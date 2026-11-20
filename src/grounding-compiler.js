@@ -965,15 +965,22 @@ export async function compileTurnZeroGrounding(options = {}) {
     const workspace = introspectWorkspaceSchemas(workspaceDir, workspaceOptions);
     const docTurns = collectDocTurns(workspace.docFiles, extraDocs);
 
-    const toolGate = createToolBudgetGate({ tools, pinnedToolNames, deferThreshold });
-    const exposedTools = toolGate.exposedTools;
-    const toolSavings = toolGate.savings;
-
     // Static system prompt excludes per-query goal and volatile timestamps to keep prefixHash stable.
     const cleanBasePrompt = String(
         baseSystemPrompt || 'You are a grounded, low-tool-call autonomous engineering agent.'
     ).trim();
     const invariantLines = normalizeStandingInvariants(standingInvariants);
+
+    const toolGate = createToolBudgetGate({
+        tools,
+        pinnedToolNames,
+        systemPrompt: cleanBasePrompt,
+        referenceTexts: invariantLines,
+        deferThreshold
+    });
+    const exposedTools = toolGate.exposedTools;
+    const toolSavings = toolGate.savings;
+
     const staticSections = [cleanBasePrompt, LOW_FORAGING_RULE];
 
     if (invariantLines.length > 0) {

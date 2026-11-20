@@ -20,6 +20,12 @@ import {
   buildScaleAwareDirective
 } from './scale-policy.js';
 import {
+  GEMINI_TOOL_RETRIEVAL_MODELS,
+  isGeminiToolRetrievalSupported,
+  resolveAutoPinnedToolNames,
+  deriveToolShortDescription,
+  buildGeminiInteractionsTools,
+  validateGeminiStatelessToolHistory,
   measureToolSchemaSavings,
   createToolBudgetGate,
   createDeltaContextTracker
@@ -61,9 +67,15 @@ import {
 
 export {
   SCALE_TIERS,
+  GEMINI_TOOL_RETRIEVAL_MODELS,
   inferModelScaleMetadata,
   resolveScaleProfile,
   buildScaleAwareDirective,
+  isGeminiToolRetrievalSupported,
+  resolveAutoPinnedToolNames,
+  deriveToolShortDescription,
+  buildGeminiInteractionsTools,
+  validateGeminiStatelessToolHistory,
   measureToolSchemaSavings,
   createToolBudgetGate,
   createDeltaContextTracker,

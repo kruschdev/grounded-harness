@@ -574,6 +574,53 @@ describe('krusch-grounded-harness v0.2.0 — Invariants INV-GH-01 .. INV-GH-10',
     }
   });
 
+  test('Gemini v1beta/interactions Tool Retrieval & Turn-0 Prompt Auto-Pinning in standalone krusch-grounded-harness', async () => {
+    const dir = makeTempWorkspace();
+    try {
+      const tools = Array.from({ length: 16 }, (_, idx) => ({
+        name: idx === 0
+          ? 'context_retrieve'
+          : idx === 5
+            ? 'git_dependency_graph'
+            : `aux_connector_${idx}`,
+        component: idx === 5 ? 'git' : 'ops',
+        description: `Connector tool ${idx} with structured JSON schema parameters. Secondary note.`,
+        inputSchema: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] }
+      }));
+
+      const grounded = await compileTurnZeroGrounding({
+        workspaceDir: dir,
+        goal: 'Inspect order totals',
+        model: 'gemini-4-argon',
+        baseSystemPrompt: 'Always call context_retrieve at session start.',
+        standingInvariants: ['Run git_dependency_graph before changing signatures.'],
+        tools,
+        pinnedToolNames: [],
+        deferThreshold: 12
+      });
+      assert.equal(grounded.ok, true);
+      const exposedNames = grounded.data.exposedTools.map((t) => t.name);
+      assert.ok(exposedNames.includes('context_retrieve'));
+      assert.ok(exposedNames.includes('git_dependency_graph'));
+
+      const gate = createToolBudgetGate({
+        tools,
+        systemPrompt: 'Call context_retrieve first.',
+        deferThreshold: 12
+      });
+      const clientInteractions = gate.toGeminiInteractionsTools({ mode: 'client', model: 'gemini-4-argon' });
+      assert.equal(clientInteractions.mode, 'client');
+      assert.equal(clientInteractions.tools[0].execution, 'client');
+      const searchHit = clientInteractions.resolveClientSearchResult({
+        id: 'fc_1',
+        arguments: { query: 'dependency', namespace: 'git' }
+      });
+      assert.equal(searchHit.result[0].name, 'git_dependency_graph');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('INV-GH-07: CSO Zero-Leak Verification across all project files', () => {
     const scanDirs = ['src', 'bin', 'tests'];
     const hostParts = [
