@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,8 +18,73 @@ import {
 function statusForErrorEnvelope(envelope) {
   const code = envelope?.error?.code || '';
   if (code === 'NOT_FOUND') return 404;
+  if (code === 'PATH_OUTSIDE_WORKSPACE') return 403;
   if (code === 'VALIDATION_ERROR' || code === 'INVALID_ARGS') return 400;
   return 500;
+}
+
+function isWithinCanonicalRoot(rootReal, targetReal) {
+  const rel = path.relative(rootReal, targetReal);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function resolveContainedWorkspaceBody(rawBody, workspaceRoot, toolName) {
+  const safeBody =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) ? { ...rawBody } : {};
+  const resolvedRoot = path.resolve(workspaceRoot || process.cwd());
+  let canonicalRoot = resolvedRoot;
+  try {
+    canonicalRoot = fs.realpathSync(resolvedRoot);
+  } catch {
+    canonicalRoot = resolvedRoot;
+  }
+
+  for (const dirKey of ['workspaceDir', 'workspace_dir']) {
+    if (typeof safeBody[dirKey] === 'string' && safeBody[dirKey].trim()) {
+      const candidateAbs = path.resolve(canonicalRoot, safeBody[dirKey].trim());
+      if (!isWithinCanonicalRoot(canonicalRoot, candidateAbs)) {
+        return {
+          ok: false,
+          envelope: errorEnvelope(
+            'PATH_OUTSIDE_WORKSPACE',
+            `${dirKey} must stay within workspaceRoot`,
+            { field: dirKey },
+            toolName
+          )
+        };
+      }
+      let candidateReal = candidateAbs;
+      if (fs.existsSync(candidateAbs)) {
+        try {
+          candidateReal = fs.realpathSync(candidateAbs);
+        } catch {
+          return {
+            ok: false,
+            envelope: errorEnvelope(
+              'PATH_OUTSIDE_WORKSPACE',
+              `${dirKey} could not be resolved safely within workspaceRoot`,
+              { field: dirKey },
+              toolName
+            )
+          };
+        }
+        if (!isWithinCanonicalRoot(canonicalRoot, candidateReal)) {
+          return {
+            ok: false,
+            envelope: errorEnvelope(
+              'PATH_OUTSIDE_WORKSPACE',
+              `${dirKey} resolves outside workspaceRoot via symlink`,
+              { field: dirKey },
+              toolName
+            )
+          };
+        }
+      }
+      safeBody[dirKey] = candidateReal;
+    }
+  }
+
+  return { ok: true, body: safeBody };
 }
 
 function respondEnvelope(ctx, envelope, successStatus = 200) {
@@ -33,6 +99,7 @@ function respondEnvelope(ctx, envelope, successStatus = 200) {
 export function buildServer({
   dbPath = config.dbPath,
   serviceName = config.serviceName,
+  workspaceRoot = config.workspaceRoot || process.cwd(),
   logger = null,
   protectedPaths = [],
   extraFloorRules = []
@@ -42,7 +109,7 @@ export function buildServer({
 
   const server = createApiServer({
     serviceName,
-    version: '0.2.0',
+    version: '0.2.1',
     logger: activeLogger,
     healthCheck: () => {
       const row = harness.db.queryOne('SELECT COUNT(*) AS count FROM grounded_sessions');
@@ -68,17 +135,32 @@ export function buildServer({
       },
 
       'POST /api/ground': async (ctx) => {
-        const res = await harness.compileTurnZeroGrounding(ctx.body || {});
+        const guarded = resolveContainedWorkspaceBody(ctx.body, workspaceRoot, 'krusch_ground_workspace');
+        if (!guarded.ok) {
+          respondEnvelope(ctx, guarded.envelope, 403);
+          return;
+        }
+        const res = await harness.compileTurnZeroGrounding(guarded.body);
         respondEnvelope(ctx, res, 200);
       },
 
       'POST /api/ground-and-start': async (ctx) => {
-        const res = await harness.groundAndStartSession(ctx.body || {});
+        const guarded = resolveContainedWorkspaceBody(ctx.body, workspaceRoot, 'krusch_ground_and_start');
+        if (!guarded.ok) {
+          respondEnvelope(ctx, guarded.envelope, 403);
+          return;
+        }
+        const res = await harness.groundAndStartSession(guarded.body);
         respondEnvelope(ctx, res, res.ok ? 201 : 400);
       },
 
       'POST /api/session/start': async (ctx) => {
-        const res = await harness.engine.startSession(ctx.body || {});
+        const guarded = resolveContainedWorkspaceBody(ctx.body, workspaceRoot, 'krusch_grounded_session_start');
+        if (!guarded.ok) {
+          respondEnvelope(ctx, guarded.envelope, 403);
+          return;
+        }
+        const res = await harness.engine.startSession(guarded.body);
         respondEnvelope(ctx, res, res.ok ? 201 : 400);
       },
 
@@ -98,7 +180,12 @@ export function buildServer({
       },
 
       'POST /api/session/verify-stop': (ctx) => {
-        const res = harness.engine.verifyStop(ctx.body || {});
+        const guarded = resolveContainedWorkspaceBody(ctx.body, workspaceRoot, 'krusch_grounded_verify_stop');
+        if (!guarded.ok) {
+          respondEnvelope(ctx, guarded.envelope, 403);
+          return;
+        }
+        const res = harness.engine.verifyStop(guarded.body);
         respondEnvelope(ctx, res, 200);
       },
 
@@ -127,8 +214,8 @@ const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolv
 if (isMain) {
   const logger = setupLogging(config.serviceName, { logDir: config.logDir });
   const { server, close } = buildServer({ logger });
-  server.listen(config.port, () => {
-    logger.info(`${config.serviceName} listening on port ${config.port}`);
+  server.listen(config.port, config.host, () => {
+    logger.info(`${config.serviceName} listening on ${config.host}:${config.port}`);
   });
   attachGracefulShutdown(server, [close], { logger });
 }

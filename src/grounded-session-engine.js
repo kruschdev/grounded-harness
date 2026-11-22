@@ -5,13 +5,17 @@
  * normalized spin-loop blocking & read memoization (`maxReadStreak === 0`),
  * scale-aware `SMALL_MODEL` soft-holds, staged-diff-only verify-on-stop,
  * zero-turn defect-only output gating, Gemini tool-less `mode: 'NONE'` config,
- * and partial `stdout` preservation on timeouts (`INV-GH-03` .. `INV-GH-10`).
+ * partial `stdout` preservation on timeouts, 3-strike mutation stall breaker,
+ * upstream source fingerprint drift invalidation, and `// INFALLIBLE:` panic/assertion
+ * auditing (`INV-GH-03` .. `INV-GH-15`).
  *
  * Pure Node 22 ESM built on `@krusch/toolkit` bricks (`INV-GH-06`, `INV-GH-07`).
  */
 
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import {
   createFrozenPolicyFloor,
@@ -1449,6 +1453,968 @@ function buildPolicyFloorArgs(args) {
   return args;
 }
 
+function isFiniteNumericInput(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return false;
+  }
+  return Number.isFinite(Number(value));
+}
+
+function normalizeTrackedRelPath(rawPath) {
+  return String(rawPath ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .trim();
+}
+
+function extractMutatedPathsFromArgs(args, extraPaths = null) {
+  /** @type {string[]} */
+  const collected = [];
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const candidate =
+      args.relPath
+      ?? args.rel_path
+      ?? args.path
+      ?? args.file_path
+      ?? args.filePath
+      ?? args.Path
+      ?? args.target_path
+      ?? args.targetPath;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      collected.push(normalizeTrackedRelPath(candidate));
+    }
+    if (Array.isArray(args.paths)) {
+      for (const p of args.paths) {
+        if (typeof p === 'string' && p.trim()) {
+          collected.push(normalizeTrackedRelPath(p));
+        }
+      }
+    }
+  }
+  if (Array.isArray(extraPaths)) {
+    for (const p of extraPaths) {
+      if (typeof p === 'string' && p.trim()) {
+        collected.push(normalizeTrackedRelPath(p));
+      }
+    }
+  }
+  return collected.filter(Boolean);
+}
+
+/**
+ * 3-Strike Zero-Progress Mutation Stall Breaker (`INV-GH-13`).
+ * Tracks consecutive verified mutating edit cycles without throttling multi-file edits
+ * made prior to running verification.
+ *
+ * @param {object} [options={}]
+ * @returns {{
+ *   stalled: boolean,
+ *   stalledStreak: number,
+ *   bestPassedCases: number | null,
+ *   mutationsSinceLastEval: number,
+ *   maxStalledMutations: number,
+ *   reason: string | null,
+ *   correctivePrompt: string | null,
+ *   nextState: {
+ *     stalledStreak: number,
+ *     bestPassedCases: number | null,
+ *     mutationsSinceLastEval: number,
+ *     stalledHolds: number
+ *   }
+ * }}
+ */
+export function evaluateMutationStallGuard(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const rawPrior = safeOpts.priorState ?? safeOpts.prior_state;
+  const safePrior = rawPrior && typeof rawPrior === 'object' ? rawPrior : {};
+
+  const rawMax =
+    safeOpts.maxStalledMutations !== undefined
+      ? safeOpts.maxStalledMutations
+      : safeOpts.max_stalled_mutations;
+  const threshold =
+    typeof rawMax !== 'boolean'
+    && rawMax !== null
+    && rawMax !== undefined
+    && rawMax !== ''
+    && Number.isInteger(Number(rawMax))
+    && Number(rawMax) > 0
+      ? Number(rawMax)
+      : 3;
+
+  const isMutating = Boolean(
+    safeOpts.isMutating !== undefined ? safeOpts.isMutating : safeOpts.is_mutating
+  );
+  const verificationPassed =
+    safeOpts.verificationPassed !== undefined
+      ? safeOpts.verificationPassed
+      : safeOpts.verification_passed;
+  const rawPassed =
+    safeOpts.passedCases !== undefined ? safeOpts.passedCases : safeOpts.passed_cases;
+  const rawTotal =
+    safeOpts.totalCases !== undefined ? safeOpts.totalCases : safeOpts.total_cases;
+
+  const prevStreak = normalizeNonNegativeInt(safePrior.stalledStreak, 0);
+  const prevBest = isFiniteNumericInput(safePrior.bestPassedCases)
+    ? Math.max(0, Math.trunc(Number(safePrior.bestPassedCases)))
+    : null;
+  const prevMutations = normalizeNonNegativeInt(safePrior.mutationsSinceLastEval, 0);
+  const prevHolds = normalizeNonNegativeInt(safePrior.stalledHolds, 0);
+
+  const hasNumericPassed = isFiniteNumericInput(rawPassed);
+  const hasNumericTotal = isFiniteNumericInput(rawTotal);
+  const hasEvalSignal = typeof verificationPassed === 'boolean' || hasNumericPassed;
+
+  let stalledStreak = prevStreak;
+  let bestPassedCases = prevBest;
+  let mutationsSinceLastEval = prevMutations;
+
+  if (!hasEvalSignal) {
+    if (isMutating === true) {
+      mutationsSinceLastEval = prevMutations + 1;
+    }
+  } else {
+    const numericPassed = hasNumericPassed ? Math.max(0, Math.trunc(Number(rawPassed))) : null;
+    const numericTotal = hasNumericTotal ? Math.max(0, Math.trunc(Number(rawTotal))) : null;
+    const allPassed =
+      verificationPassed === true
+      || (numericPassed !== null
+        && numericTotal !== null
+        && numericTotal > 0
+        && numericPassed >= numericTotal
+        && verificationPassed !== false);
+
+    if (allPassed) {
+      stalledStreak = 0;
+      mutationsSinceLastEval = 0;
+      bestPassedCases =
+        numericPassed !== null ? Math.max(prevBest ?? 0, numericPassed) : prevBest;
+    } else if (prevBest !== null && numericPassed !== null && numericPassed > prevBest) {
+      stalledStreak = 0;
+      bestPassedCases = numericPassed;
+      mutationsSinceLastEval = 0;
+    } else if (prevBest === null && prevMutations === 0 && isMutating !== true) {
+      bestPassedCases = numericPassed ?? 0;
+      stalledStreak = 0;
+      mutationsSinceLastEval = 0;
+    } else {
+      stalledStreak = prevStreak + 1;
+      bestPassedCases =
+        prevBest === null
+          ? (numericPassed ?? 0)
+          : numericPassed !== null
+            ? Math.max(prevBest, numericPassed)
+            : prevBest;
+      mutationsSinceLastEval = 0;
+    }
+  }
+
+  const stalled = stalledStreak >= threshold;
+  const reason = stalled ? 'STALLED_MUTATION_LOOP' : null;
+  const correctivePrompt = stalled
+    ? `Mutation stall breaker triggered (${stalledStreak}/${threshold} consecutive verified edit cycles with zero net test progress${bestPassedCases !== null ? `; bestPassedCases=${bestPassedCases}` : ''}). Stop blind mutating edits: inspect failing assertions and specification contracts, or surface remaining mismatches and missing domain rules to the user.`
+    : null;
+
+  return {
+    stalled,
+    stalledStreak,
+    bestPassedCases,
+    mutationsSinceLastEval,
+    maxStalledMutations: threshold,
+    reason,
+    correctivePrompt,
+    nextState: {
+      stalledStreak,
+      bestPassedCases,
+      mutationsSinceLastEval,
+      stalledHolds: prevHolds
+    }
+  };
+}
+
+function isLexicallyContainedPath(rootDir, targetAbs) {
+  const rel = path.relative(rootDir, targetAbs);
+  return Boolean(
+    rel
+      && rel !== '..'
+      && !rel.startsWith('../')
+      && !rel.startsWith('..\\')
+      && !path.isAbsolute(rel)
+  );
+}
+
+function readSafeWorkspaceFileSha256(resolvedRoot, realRoot, normRelPath, maxBytes = 67108864) {
+  if (!normRelPath || path.isAbsolute(normRelPath) || !realRoot) {
+    return { validPath: false, sha256: null };
+  }
+  const segments = normRelPath.split('/');
+  if (segments.some((seg) => seg === '..' || seg === '')) {
+    return { validPath: false, sha256: null };
+  }
+  const candidateAbs = path.resolve(resolvedRoot, normRelPath);
+  if (!isLexicallyContainedPath(resolvedRoot, candidateAbs)) {
+    return { validPath: false, sha256: null };
+  }
+
+  // Verify nearest existing ancestor stays inside realRoot (blocks parent-symlink existence oracle)
+  let probeDir = path.dirname(candidateAbs);
+  while (probeDir.length >= resolvedRoot.length) {
+    if (fs.existsSync(probeDir)) {
+      try {
+        const realAncestor = fs.realpathSync(probeDir);
+        if (realAncestor !== realRoot && !isLexicallyContainedPath(realRoot, realAncestor)) {
+          return { validPath: false, sha256: null };
+        }
+      } catch {
+        return { validPath: false, sha256: null };
+      }
+      break;
+    }
+    const nextParent = path.dirname(probeDir);
+    if (nextParent === probeDir) break;
+    probeDir = nextParent;
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(candidateAbs);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') {
+      return { validPath: true, sha256: null };
+    }
+    return { validPath: false, sha256: null };
+  }
+
+  try {
+    const realTarget = fs.realpathSync(candidateAbs);
+    if (realTarget !== realRoot && !isLexicallyContainedPath(realRoot, realTarget)) {
+      return { validPath: false, sha256: null };
+    }
+    const targetStat = lstat.isSymbolicLink() ? fs.statSync(realTarget) : lstat;
+    if (!targetStat.isFile() || targetStat.size > maxBytes) {
+      return { validPath: false, sha256: null };
+    }
+    const buf = fs.readFileSync(realTarget);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return { validPath: true, sha256 };
+  } catch {
+    return { validPath: false, sha256: null };
+  }
+}
+
+function digestsEqual(expected, actual) {
+  if (typeof expected !== 'string' || typeof actual !== 'string') {
+    return false;
+  }
+  const a = expected.trim();
+  const b = actual.trim();
+  if (/^[0-9a-f]{64}$/i.test(a) && /^[0-9a-f]{64}$/i.test(b)) {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return a === b;
+}
+
+/**
+ * Upstream Source Fingerprint Drift Invalidation (`INV-GH-14`).
+ * Compares Turn-0 / baseline SHA-256 digests against current digests or safe bounded
+ * `workspaceDir` reads while exempting paths mutated by the active session.
+ *
+ * @param {object} [options={}]
+ * @returns {{
+ *   drifted: boolean,
+ *   driftedFiles: Array<{ path: string, expectedSha256: string, actualSha256: string | null, status: string }>,
+ *   checkedCount: number,
+ *   reason: string | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function evaluateSourceFingerprintDrift(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const rawBaseline = safeOpts.baselineDigests ?? safeOpts.baseline_digests;
+  const baseline =
+    rawBaseline && typeof rawBaseline === 'object' && !Array.isArray(rawBaseline)
+      ? rawBaseline
+      : {};
+  const rawCurrent =
+    safeOpts.currentDigests !== undefined ? safeOpts.currentDigests : safeOpts.current_digests;
+  const hasCurrentMap =
+    rawCurrent !== null && typeof rawCurrent === 'object' && !Array.isArray(rawCurrent);
+  const rawWorkspaceDir =
+    safeOpts.workspaceDir !== undefined ? safeOpts.workspaceDir : safeOpts.workspace_dir;
+  const workspaceDir =
+    typeof rawWorkspaceDir === 'string' && rawWorkspaceDir.trim()
+      ? rawWorkspaceDir.trim()
+      : null;
+  const rawMutated = safeOpts.sessionMutatedPaths ?? safeOpts.session_mutated_paths;
+  const mutatedArr = Array.isArray(rawMutated) ? rawMutated : [];
+
+  const resolvedRoot = workspaceDir ? path.resolve(workspaceDir) : null;
+  let realRoot = null;
+  if (resolvedRoot) {
+    try {
+      realRoot = fs.realpathSync(resolvedRoot);
+    } catch {
+      realRoot = null;
+    }
+  }
+
+  const mutatedSet = new Set();
+  for (const item of mutatedArr) {
+    const norm = normalizeTrackedRelPath(item);
+    if (norm) {
+      mutatedSet.add(norm);
+    }
+    if (resolvedRoot && typeof item === 'string' && path.isAbsolute(item.trim())) {
+      const rel = path.relative(resolvedRoot, path.resolve(item.trim())).replace(/\\/g, '/');
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        mutatedSet.add(normalizeTrackedRelPath(rel));
+      }
+    }
+  }
+
+  /** @type {Map<string, string | null> | null} */
+  let currentMap = null;
+  if (hasCurrentMap) {
+    currentMap = new Map();
+    for (const [k, v] of Object.entries(rawCurrent)) {
+      const nk = normalizeTrackedRelPath(k);
+      if (!nk) continue;
+      if (v === null || v === undefined || v === '') {
+        currentMap.set(nk, null);
+      } else {
+        currentMap.set(nk, String(v).trim());
+      }
+    }
+  }
+
+  /** @type {Array<{ path: string, expectedSha256: string, actualSha256: string | null, status: string }>} */
+  const driftedFiles = [];
+  let checkedCount = 0;
+
+  for (const [rawKey, rawExpected] of Object.entries(baseline)) {
+    const normKey = normalizeTrackedRelPath(rawKey);
+    if (!normKey || rawExpected === null || rawExpected === undefined || rawExpected === '') {
+      continue;
+    }
+    if (mutatedSet.has(normKey)) {
+      continue;
+    }
+
+    const expectedSha256 = String(rawExpected).trim();
+    /** @type {string | null | undefined} */
+    let actualSha256;
+
+    if (currentMap !== null && currentMap.has(normKey)) {
+      actualSha256 = currentMap.get(normKey);
+      checkedCount += 1;
+    } else if (resolvedRoot !== null) {
+      const diskRes = readSafeWorkspaceFileSha256(resolvedRoot, realRoot, normKey);
+      if (!diskRes.validPath) {
+        continue;
+      }
+      actualSha256 = diskRes.sha256;
+      checkedCount += 1;
+    } else if (currentMap !== null) {
+      actualSha256 = null;
+      checkedCount += 1;
+    } else {
+      continue;
+    }
+
+    if (actualSha256 === null || actualSha256 === undefined) {
+      driftedFiles.push({
+        path: normKey,
+        expectedSha256,
+        actualSha256: null,
+        status: 'DELETED_UPSTREAM'
+      });
+    } else if (!digestsEqual(expectedSha256, actualSha256)) {
+      driftedFiles.push({
+        path: normKey,
+        expectedSha256,
+        actualSha256,
+        status: 'MODIFIED_UPSTREAM'
+      });
+    }
+  }
+
+  const drifted = driftedFiles.length > 0;
+  const reason = drifted ? 'STALE_GROUNDING_DRIFT' : null;
+  const correctivePrompt = drifted
+    ? `Upstream source fingerprint drift detected on ${driftedFiles.length} unmutated baseline file(s): ${driftedFiles.slice(0, 5).map((f) => `${f.path} (${f.status})`).join(', ')}. Re-read/re-ground the upstream changes and re-run verification before completing.`
+    : null;
+
+  return {
+    drifted,
+    driftedFiles,
+    checkedCount,
+    reason,
+    correctivePrompt
+  };
+}
+
+function detectInfallibleAuditLanguage(language, filePath, code) {
+  const cleanLang = String(language ?? '').trim().toLowerCase();
+  if (cleanLang === 'rust' || cleanLang === 'rs') {
+    return 'rust';
+  }
+  if (
+    cleanLang === 'javascript'
+    || cleanLang === 'js'
+    || cleanLang === 'jsx'
+    || cleanLang === 'mjs'
+    || cleanLang === 'cjs'
+    || cleanLang === 'typescript'
+    || cleanLang === 'ts'
+    || cleanLang === 'tsx'
+  ) {
+    return 'javascript';
+  }
+
+  const cleanPath = String(filePath ?? '').trim().toLowerCase();
+  if (cleanPath.endsWith('.rs')) {
+    return 'rust';
+  }
+  if (/\.(?:[mc]?[jt]sx?)$/.test(cleanPath)) {
+    return 'javascript';
+  }
+
+  if (
+    /\b(?:pub\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*\b|\bResult\s*<|\b(?:panic|todo|unimplemented)!\s*\(/.test(
+      code
+    )
+    && !/\b(?:okEnvelope|errorEnvelope)\b/.test(code)
+  ) {
+    return 'rust';
+  }
+  return 'javascript';
+}
+
+function hasValidInfallibleComment(commentText) {
+  const match = /\/\/\s*INFALLIBLE\s*:\s*([\s\S]*)$/.exec(commentText);
+  if (!match) return false;
+  const nonWsReason = match[1].replace(/\s+/g, '');
+  return nonWsReason.length >= 3;
+}
+
+function sanitizeSourceForInfallibleAudit(rawCode, language) {
+  const input = String(rawCode ?? '').replace(/\r\n?/g, '\n');
+  const len = input.length;
+  /** @type {Set<number>} */
+  const infallibleLines = new Set();
+  const chars = [];
+  let line = 1;
+  let i = 0;
+
+  if (language === 'rust') {
+    while (i < len) {
+      const ch = input[i];
+
+      if (ch === '\n') {
+        chars.push('\n');
+        line += 1;
+        i += 1;
+        continue;
+      }
+
+      // Line comment `// ...`
+      if (ch === '/' && input[i + 1] === '/') {
+        const nlIdx = input.indexOf('\n', i + 2);
+        const end = nlIdx === -1 ? len : nlIdx;
+        const slice = input.slice(i, end);
+        if (hasValidInfallibleComment(slice)) {
+          infallibleLines.add(line);
+        }
+        for (let k = i; k < end; k += 1) {
+          chars.push(' ');
+        }
+        i = end;
+        continue;
+      }
+
+      // Nested Rust block comment `/* ... */`
+      if (ch === '/' && input[i + 1] === '*') {
+        let depth = 1;
+        chars.push(' ', ' ');
+        i += 2;
+        while (i < len && depth > 0) {
+          if (input[i] === '/' && input[i + 1] === '*') {
+            depth += 1;
+            chars.push(' ', ' ');
+            i += 2;
+          } else if (input[i] === '*' && input[i + 1] === '/') {
+            depth -= 1;
+            chars.push(' ', ' ');
+            i += 2;
+          } else if (input[i] === '\n') {
+            chars.push('\n');
+            line += 1;
+            i += 1;
+          } else {
+            chars.push(' ');
+            i += 1;
+          }
+        }
+        continue;
+      }
+
+      // Rust raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
+      const prevIsIdent = i > 0 && /[A-Za-z0-9_]/.test(input[i - 1]);
+      if (!prevIsIdent && (ch === 'r' || (ch === 'b' && input[i + 1] === 'r'))) {
+        const rIdx = ch === 'b' ? i + 1 : i;
+        let hashCount = 0;
+        while (rIdx + 1 + hashCount < len && input[rIdx + 1 + hashCount] === '#') {
+          hashCount += 1;
+        }
+        if (input[rIdx + 1 + hashCount] === '"') {
+          const prefixLen = rIdx + 1 + hashCount + 1 - i;
+          for (let k = 0; k < prefixLen; k += 1) {
+            chars.push(' ');
+          }
+          i += prefixLen;
+          const closingHashes = '#'.repeat(hashCount);
+          while (i < len) {
+            if (
+              input[i] === '"'
+              && (hashCount === 0 || input.slice(i + 1, i + 1 + hashCount) === closingHashes)
+            ) {
+              for (let k = 0; k < 1 + hashCount; k += 1) {
+                chars.push(' ');
+              }
+              i += 1 + hashCount;
+              break;
+            }
+            if (input[i] === '\n') {
+              chars.push('\n');
+              line += 1;
+            } else {
+              chars.push(' ');
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+
+      // Rust standard or byte string `"..."` / `b"..."`
+      if (ch === '"' || (!prevIsIdent && ch === 'b' && input[i + 1] === '"')) {
+        const openLen = ch === 'b' ? 2 : 1;
+        for (let k = 0; k < openLen; k += 1) {
+          chars.push(' ');
+        }
+        i += openLen;
+        while (i < len) {
+          if (input[i] === '\\' && i + 1 < len) {
+            chars.push(' ');
+            if (input[i + 1] === '\n') {
+              chars.push('\n');
+              line += 1;
+            } else {
+              chars.push(' ');
+            }
+            i += 2;
+            continue;
+          }
+          if (input[i] === '"') {
+            chars.push(' ');
+            i += 1;
+            break;
+          }
+          if (input[i] === '\n') {
+            chars.push('\n');
+            line += 1;
+          } else {
+            chars.push(' ');
+          }
+          i += 1;
+        }
+        continue;
+      }
+
+      // Rust char literal `'x'` / `b'x'` (distinguished from lifetime `'a` / `'static`)
+      if (ch === '\'' || (!prevIsIdent && ch === 'b' && input[i + 1] === '\'')) {
+        const qIdx = ch === 'b' ? i + 1 : i;
+        const tail = input.slice(qIdx + 1, qIdx + 14);
+        const charMatch =
+          /^(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|[^\r\n])|[^'\\\r\n])'/.exec(tail);
+        if (charMatch) {
+          const span = qIdx - i + 1 + charMatch[0].length;
+          for (let k = 0; k < span; k += 1) {
+            chars.push(' ');
+          }
+          i += span;
+          continue;
+        }
+      }
+
+      chars.push(ch);
+      i += 1;
+    }
+
+    // Blank out `#[cfg(test)]` modules and functions while preserving exact newlines
+    const sanitizedPreCfg = chars.join('');
+    const cfgAttrRe = /#\[\s*cfg\s*\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\]/g;
+    let attrMatch;
+    while ((attrMatch = cfgAttrRe.exec(sanitizedPreCfg)) !== null) {
+      const cfgExpr = attrMatch[1] || '';
+      if (!/\btest\b/.test(cfgExpr) || /\bnot\s*\(\s*test\b/.test(cfgExpr)) {
+        continue;
+      }
+      let cursor = attrMatch.index + attrMatch[0].length;
+      // Skip whitespace and stacked attributes (`#[...]`)
+      while (cursor < len) {
+        while (cursor < len && /\s/.test(sanitizedPreCfg[cursor])) {
+          cursor += 1;
+        }
+        if (sanitizedPreCfg[cursor] === '#' && sanitizedPreCfg[cursor + 1] === '[') {
+          let bracketDepth = 1;
+          cursor += 2;
+          while (cursor < len && bracketDepth > 0) {
+            if (sanitizedPreCfg[cursor] === '[') bracketDepth += 1;
+            else if (sanitizedPreCfg[cursor] === ']') bracketDepth -= 1;
+            cursor += 1;
+          }
+          continue;
+        }
+        break;
+      }
+
+      const itemTail = sanitizedPreCfg.slice(cursor);
+      const modOrFnMatch =
+        /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(?:mod|fn)\b/.exec(itemTail);
+      if (!modOrFnMatch) {
+        continue;
+      }
+
+      let braceStart = cursor + modOrFnMatch[0].length;
+      while (
+        braceStart < len
+        && sanitizedPreCfg[braceStart] !== '{'
+        && sanitizedPreCfg[braceStart] !== ';'
+      ) {
+        braceStart += 1;
+      }
+      let blankEnd = braceStart;
+      if (sanitizedPreCfg[braceStart] === '{') {
+        let braceDepth = 1;
+        let scan = braceStart + 1;
+        while (scan < len && braceDepth > 0) {
+          if (sanitizedPreCfg[scan] === '{') braceDepth += 1;
+          else if (sanitizedPreCfg[scan] === '}') braceDepth -= 1;
+          scan += 1;
+        }
+        blankEnd = scan;
+      } else if (sanitizedPreCfg[braceStart] === ';') {
+        blankEnd = braceStart + 1;
+      }
+
+      for (let pos = attrMatch.index; pos < blankEnd; pos += 1) {
+        if (chars[pos] !== '\n') {
+          chars[pos] = ' ';
+        }
+      }
+      cfgAttrRe.lastIndex = blankEnd;
+    }
+
+    return { sanitizedCode: chars.join(''), infallibleLines };
+  }
+
+  // JavaScript / TypeScript mode (with template `${...}` expression support)
+  let inTemplate = false;
+  let braceDepth = 0;
+  /** @type {number[]} */
+  const templateBraceStack = [];
+
+  while (i < len) {
+    const ch = input[i];
+
+    if (inTemplate) {
+      if (ch === '\\' && i + 1 < len) {
+        chars.push(' ');
+        if (input[i + 1] === '\n') {
+          chars.push('\n');
+          line += 1;
+        } else {
+          chars.push(' ');
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && input[i + 1] === '{') {
+        templateBraceStack.push(braceDepth);
+        inTemplate = false;
+        chars.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        inTemplate = false;
+        chars.push(' ');
+        i += 1;
+        continue;
+      }
+      if (ch === '\n') {
+        chars.push('\n');
+        line += 1;
+      } else {
+        chars.push(' ');
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\n') {
+      chars.push('\n');
+      line += 1;
+      i += 1;
+      continue;
+    }
+
+    // Line comment `// ...`
+    if (ch === '/' && input[i + 1] === '/') {
+      const nlIdx = input.indexOf('\n', i + 2);
+      const end = nlIdx === -1 ? len : nlIdx;
+      const slice = input.slice(i, end);
+      if (hasValidInfallibleComment(slice)) {
+        infallibleLines.add(line);
+      }
+      for (let k = i; k < end; k += 1) {
+        chars.push(' ');
+      }
+      i = end;
+      continue;
+    }
+
+    // Block comment `/* ... */`
+    if (ch === '/' && input[i + 1] === '*') {
+      chars.push(' ', ' ');
+      i += 2;
+      while (i < len) {
+        if (input[i] === '*' && input[i + 1] === '/') {
+          chars.push(' ', ' ');
+          i += 2;
+          break;
+        }
+        if (input[i] === '\n') {
+          chars.push('\n');
+          line += 1;
+        } else {
+          chars.push(' ');
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Single or double quoted string `'...'` / `"..."`
+    if (ch === '\'' || ch === '"') {
+      const quoteChar = ch;
+      chars.push(' ');
+      i += 1;
+      while (i < len) {
+        if (input[i] === '\\' && i + 1 < len) {
+          chars.push(' ');
+          if (input[i + 1] === '\n') {
+            chars.push('\n');
+            line += 1;
+          } else {
+            chars.push(' ');
+          }
+          i += 2;
+          continue;
+        }
+        if (input[i] === quoteChar) {
+          chars.push(' ');
+          i += 1;
+          break;
+        }
+        if (input[i] === '\n') {
+          chars.push('\n');
+          line += 1;
+          i += 1;
+          break;
+        }
+        chars.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '`') {
+      inTemplate = true;
+      chars.push(' ');
+      i += 1;
+      continue;
+    }
+
+    if (ch === '{') {
+      braceDepth += 1;
+      chars.push('{');
+      i += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      if (
+        templateBraceStack.length > 0
+        && braceDepth === templateBraceStack[templateBraceStack.length - 1]
+      ) {
+        templateBraceStack.pop();
+        inTemplate = true;
+        chars.push(' ');
+        i += 1;
+        continue;
+      }
+      braceDepth = Math.max(0, braceDepth - 1);
+      chars.push('}');
+      i += 1;
+      continue;
+    }
+
+    chars.push(ch);
+    i += 1;
+  }
+
+  return { sanitizedCode: chars.join(''), infallibleLines };
+}
+
+/**
+ * `// INFALLIBLE: <reason>` Panic & Assertion Surface Auditor (`INV-GH-15`).
+ * Scans fallible Rust (`Result<...>`) and JS/TS (`okEnvelope` / `errorEnvelope`) modules
+ * while ignoring string literals, comments, and Rust `#[cfg(test)]` modules.
+ *
+ * @param {object} [options={}]
+ * @returns {{
+ *   passed: boolean,
+ *   language: string,
+ *   fallibleContractDetected: boolean,
+ *   findings: Array<{ line: number, column: number, kind: string, snippet: string, filePath: string, fix: string }>,
+ *   reason: string | null,
+ *   correctivePrompt: string | null
+ * }}
+ */
+export function auditInfallibleAssertions(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  const rawCode = String(safeOpts.code ?? '');
+  const cleanFilePath = String(safeOpts.filePath ?? safeOpts.file_path ?? '');
+  const requireFallibleContract =
+    safeOpts.requireFallibleContract !== undefined
+      ? safeOpts.requireFallibleContract !== false
+      : safeOpts.require_fallible_contract !== false;
+
+  const language = detectInfallibleAuditLanguage(safeOpts.language, cleanFilePath, rawCode);
+  const { sanitizedCode, infallibleLines } = sanitizeSourceForInfallibleAudit(rawCode, language);
+
+  const fallibleContractDetected =
+    language === 'rust'
+      ? /\bResult\s*</.test(sanitizedCode)
+      : /\b(?:okEnvelope|errorEnvelope|okMcpResult|errorMcpResult)\b/.test(sanitizedCode);
+
+  if (requireFallibleContract && !fallibleContractDetected) {
+    return {
+      passed: true,
+      language,
+      fallibleContractDetected: false,
+      findings: [],
+      reason: null,
+      correctivePrompt: null
+    };
+  }
+
+  const rawLines = rawCode.replace(/\r\n?/g, '\n').split('\n');
+  const sanitizedLines = sanitizedCode.split('\n');
+
+  const rules =
+    language === 'rust'
+      ? [
+          {
+            kind: 'unimplemented!',
+            regex: /\bunimplemented!\s*\(/g,
+            allowInfallibleAnnotation: false,
+            fix: 'Replace `unimplemented!(...)` with complete fallible logic returning `Result`.'
+          },
+          {
+            kind: 'todo!',
+            regex: /\btodo!\s*\(/g,
+            allowInfallibleAnnotation: false,
+            fix: 'Replace `todo!(...)` with complete fallible logic returning `Result`.'
+          },
+          {
+            kind: 'unwrap',
+            regex: /\.\s*unwrap\s*\(\s*\)/g,
+            allowInfallibleAnnotation: true,
+            fix: 'Propagate errors via `?` / `.map_err(...)` or justify with `// INFALLIBLE: <reason>`.'
+          },
+          {
+            kind: 'expect',
+            regex: /\.\s*expect\s*\(/g,
+            allowInfallibleAnnotation: true,
+            fix: 'Propagate errors via `?` / `.ok_or_else(...)` or justify with `// INFALLIBLE: <reason>`.'
+          },
+          {
+            kind: 'panic!',
+            regex: /\bpanic!\s*\(/g,
+            allowInfallibleAnnotation: true,
+            fix: 'Return `Err(...)` instead of `panic!(...)`, or justify with `// INFALLIBLE: <reason>`.'
+          }
+        ]
+      : [
+          {
+            kind: 'process.exit',
+            regex: /\bprocess\s*\.\s*exit\s*\(/g,
+            allowInfallibleAnnotation: true,
+            fix: 'Return `errorEnvelope(...)` instead of `process.exit(...)`, or justify with `// INFALLIBLE: <reason>`.'
+          }
+        ];
+
+  /** @type {Array<{ line: number, column: number, kind: string, snippet: string, filePath: string, fix: string }>} */
+  const findings = [];
+
+  for (let idx = 0; idx < sanitizedLines.length; idx += 1) {
+    const lineNum = idx + 1;
+    const cleanLine = sanitizedLines[idx];
+    if (!cleanLine.trim()) continue;
+
+    const annotatedInfallible =
+      infallibleLines.has(lineNum) || infallibleLines.has(lineNum - 1);
+
+    for (const rule of rules) {
+      if (rule.allowInfallibleAnnotation && annotatedInfallible) {
+        continue;
+      }
+      rule.regex.lastIndex = 0;
+      let match;
+      while ((match = rule.regex.exec(cleanLine)) !== null) {
+        findings.push({
+          line: lineNum,
+          column: match.index + 1,
+          kind: rule.kind,
+          snippet: String(rawLines[idx] ?? '').trim().slice(0, 160),
+          filePath: cleanFilePath,
+          fix: rule.fix
+        });
+      }
+    }
+  }
+
+  findings.sort((a, b) => (a.line !== b.line ? a.line - b.line : a.column - b.column));
+
+  const passed = findings.length === 0;
+  const reason = passed ? null : 'UNEXPLAINED_INFALLIBLE_ASSERTION';
+  const correctivePrompt = passed
+    ? null
+    : `Unexplained panic/assertion surface detected (${findings.length} finding(s): ${findings.slice(0, 5).map((f) => `${f.filePath ? `${f.filePath}:` : 'L'}${f.line} ${f.kind}`).join(', ')}). Propagate structured fallible errors (\`Result\` / \`errorEnvelope\`), remove \`todo!\`/\`unimplemented!\` stubs, or document proven invariants with \`// INFALLIBLE: <reason>\` on the same or preceding line.`;
+
+  return {
+    passed,
+    language,
+    fallibleContractDetected,
+    findings,
+    reason,
+    correctivePrompt
+  };
+}
+
 function assertValidDbHandle(db) {
   if (
     !db
@@ -1663,6 +2629,19 @@ export function createGroundedSessionEngine({
     const enableDartBoundaryGuard =
       safeParams.enable_dart_boundary_guard !== false
       && safeParams.enableDartBoundaryGuard !== false;
+    const rawMaxStalled =
+      safeParams.max_stalled_mutations !== undefined
+        ? safeParams.max_stalled_mutations
+        : safeParams.maxStalledMutations;
+    const maxStalledMutations =
+      typeof rawMaxStalled !== 'boolean'
+      && rawMaxStalled !== null
+      && rawMaxStalled !== undefined
+      && rawMaxStalled !== ''
+      && Number.isInteger(Number(rawMaxStalled))
+      && Number(rawMaxStalled) > 0
+        ? Number(rawMaxStalled)
+        : 3;
     const initialDriftState = {
       driftScore: 0,
       overcollectionCount: 0,
@@ -1670,7 +2649,18 @@ export function createGroundedSessionEngine({
       taintedDomains: [],
       maxBulkLimit,
       enableAuthDriftGuard,
-      enableDartBoundaryGuard
+      enableDartBoundaryGuard,
+      maxStalledMutations,
+      mutationStall: {
+        stalledStreak: 0,
+        bestPassedCases: null,
+        mutationsSinceLastEval: 0,
+        stalledHolds: 0
+      },
+      sessionMutatedPaths: [],
+      stalledMutationHolds: 0,
+      staleGroundingBlocks: 0,
+      infallibleAuditBlocks: 0
     };
     const attestedScopes = inferGoalAttestedScopes(goal, allowedScopes);
     const now = Date.now();
@@ -2266,6 +3256,13 @@ export function createGroundedSessionEngine({
       [sessionId]
     );
     const lastMutationRowId = Number(lastMutationRow?.max_rowid ?? 0);
+    const lastStateBoundaryRow = db.queryOne(
+      `SELECT MAX(rowid) AS max_rowid
+       FROM grounded_events
+       WHERE session_id = ? AND is_mutating = 1 AND status IN ('COMMITTED', 'UNKNOWN_COMMIT')`,
+      [sessionId]
+    );
+    const lastStateBoundaryRowId = Number(lastStateBoundaryRow?.max_rowid ?? 0);
     const commandText = extractCommandTextFromArgs(effectiveArgs);
 
     // Check 2.5: Meta-Harness Evolved HOLD_* Rules (e.g. HOLD_PSEUDO_COMPLETION_LOOP, HOLD_TOOL_PATTERN)
@@ -2326,6 +3323,83 @@ export function createGroundedSessionEngine({
         && matchesEvolvedRule(rule, cleanToolName, commandText)
     );
 
+    // Check 2.75: 3-Strike Zero-Progress Mutation Stall Breaker (`INV-GH-13`)
+    const allowStalledMutation =
+      safeParams.allow_stalled_mutation === true || safeParams.allowStalledMutation === true;
+    if (isMutating && !allowStalledMutation) {
+      const maxStalledThreshold =
+        typeof storedDriftState.maxStalledMutations !== 'boolean'
+        && storedDriftState.maxStalledMutations !== null
+        && storedDriftState.maxStalledMutations !== undefined
+        && storedDriftState.maxStalledMutations !== ''
+        && Number.isInteger(Number(storedDriftState.maxStalledMutations))
+        && Number(storedDriftState.maxStalledMutations) > 0
+          ? Number(storedDriftState.maxStalledMutations)
+          : 3;
+      const priorMutStall =
+        storedDriftState.mutationStall && typeof storedDriftState.mutationStall === 'object'
+          ? storedDriftState.mutationStall
+          : {};
+      const stalledStreak = normalizeNonNegativeInt(priorMutStall.stalledStreak, 0);
+      if (stalledStreak >= maxStalledThreshold) {
+        const bestPassedCases = isFiniteNumericInput(priorMutStall.bestPassedCases)
+          ? Math.max(0, Math.trunc(Number(priorMutStall.bestPassedCases)))
+          : null;
+        const correctivePrompt =
+          `Mutation stall breaker triggered (${stalledStreak}/${maxStalledThreshold} consecutive verified edit cycles with zero net test progress${bestPassedCases !== null ? `; bestPassedCases=${bestPassedCases}` : ''}). Stop blind mutating edits: inspect failing assertions and specification contracts, or surface remaining mismatches and missing domain rules to the user.`;
+        const baseDriftForHold =
+          updatedDriftStateJson !== null
+            ? safeParseJsonObject(updatedDriftStateJson)
+            : { ...storedDriftState };
+        const nextStalledHolds =
+          normalizeNonNegativeInt(baseDriftForHold.stalledMutationHolds, 0) + 1;
+        const nextDriftForHold = {
+          ...baseDriftForHold,
+          stalledMutationHolds: nextStalledHolds,
+          mutationStall: {
+            stalledStreak,
+            bestPassedCases,
+            mutationsSinceLastEval: normalizeNonNegativeInt(
+              priorMutStall.mutationsSinceLastEval,
+              0
+            ),
+            stalledHolds: normalizeNonNegativeInt(priorMutStall.stalledHolds, 0) + 1
+          }
+        };
+
+        db.transaction(() => {
+          db.run(
+            `UPDATE grounded_sessions
+             SET drift_state_json = ?, updated_at_ms = ?
+             WHERE session_id = ?`,
+            [JSON.stringify(nextDriftForHold), now, sessionId]
+          );
+          insertEvent({
+            decision: 'HOLD',
+            status: 'HELD',
+            issues: [{ code: 'STALLED_MUTATION_LOOP', message: correctivePrompt }]
+          });
+        });
+
+        return okEnvelope(
+          'krusch_grounded_intercept',
+          `Held mutating tool call ${cleanToolName} by mutation stall breaker (${stalledStreak}/${maxStalledThreshold})`,
+          {
+            decision: 'HOLD',
+            status: 'HELD',
+            reason: 'STALLED_MUTATION_LOOP',
+            stalledStreak,
+            bestPassedCases,
+            correctivePrompt,
+            isMutating: true,
+            isForaging: false,
+            event_id,
+            call_signature: callSignature
+          }
+        );
+      }
+    }
+
     // Check 3: Duplicate Mutating Write Guard (consecutive identical mutations without an intervening different mutation)
     if (isMutating && !exemptDuplicateWrite) {
       const lastDiffMutationRow = db.queryOne(
@@ -2375,6 +3449,67 @@ export function createGroundedSessionEngine({
           }
         );
       }
+
+      // Check 3.25: Ambiguous UNKNOWN_COMMIT Write Reconciliation Gate
+      const unknownCommitRow = db.queryOne(
+        `SELECT rowid, result_preview
+         FROM grounded_events
+         WHERE session_id = ? AND call_signature = ? AND status = 'UNKNOWN_COMMIT' AND rowid > ?
+         ORDER BY rowid DESC
+         LIMIT 1`,
+        [sessionId, callSignature, lastMutationRowId]
+      );
+      if (unknownCommitRow) {
+        const ucRowId = Number(unknownCommitRow.rowid || 0);
+        const newerTerminalAttempt = db.queryOne(
+          `SELECT rowid
+           FROM grounded_events
+           WHERE session_id = ? AND call_signature = ? AND status IN ('COMMITTED', 'FAILED') AND rowid > ?
+           LIMIT 1`,
+          [sessionId, callSignature, ucRowId]
+        );
+        if (!newerTerminalAttempt) {
+          const reconReadRow = db.queryOne(
+            `SELECT COUNT(*) AS cnt
+             FROM grounded_events
+             WHERE session_id = ?
+               AND is_mutating = 0
+               AND status = 'COMMITTED'
+               AND rowid > ?
+               AND tool_name NOT IN ('tool_search', 'tool_describe', 'whoami', 'pwd', 'status', 'doctor')
+               AND issues_json NOT LIKE '%RECONCILIATION_INCONCLUSIVE%'`,
+            [sessionId, ucRowId]
+          );
+          const reconcilingReads = Number(reconReadRow?.cnt ?? 0);
+          if (reconcilingReads === 0) {
+            const detail = `Prior mutating call "${cleanToolName}" ended in UNKNOWN_COMMIT (timeout or lost response). Execute a read-only reconciliation check first to verify whether the remote mutation already landed before retrying.`;
+            const cachedPreview = String(unknownCommitRow.result_preview ?? '');
+            insertEvent({
+              decision: 'HOLD',
+              status: 'HELD',
+              issues: [{ code: 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION', message: detail }],
+              result_preview: cachedPreview
+            });
+
+            return okEnvelope(
+              'krusch_grounded_intercept',
+              `Held unverified UNKNOWN_COMMIT retry for ${cleanToolName}`,
+              {
+                decision: 'HOLD',
+                status: 'HELD',
+                reason: 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION',
+                detail,
+                correctivePrompt: detail,
+                cachedPreview,
+                isMutating: true,
+                isForaging: false,
+                event_id,
+                call_signature: callSignature
+              }
+            );
+          }
+        }
+      }
     }
 
     // Check 3.5: Passive Spin-Loop Guard on repeated FAILED or already-MEMOIZED calls since last mutation (`INV-GH-04`)
@@ -2405,7 +3540,7 @@ export function createGroundedSessionEngine({
            WHERE session_id = ? AND call_signature = ? AND is_mutating = 0 AND status = 'COMMITTED' AND rowid > ?
            ORDER BY updated_at_ms DESC, rowid DESC
            LIMIT 1`,
-          [sessionId, callSignature, lastMutationRowId]
+          [sessionId, callSignature, lastStateBoundaryRowId]
         );
         if (committedReadRow) {
           memoHit = true;
@@ -2587,7 +3722,10 @@ export function createGroundedSessionEngine({
       safeParams.call_signature ?? safeParams.callSignature ?? ''
     ).trim();
     const timedOut = Boolean(safeParams.timed_out ?? safeParams.timedOut ?? false);
-    const isOk = timedOut ? false : safeParams.ok !== false;
+    const explicitUnknownCommit = Boolean(
+      safeParams.unknown_commit ?? safeParams.unknownCommit ?? false
+    );
+    const isOk = timedOut || explicitUnknownCommit ? false : safeParams.ok !== false;
     const rawPreview = safeParams.result_preview ?? safeParams.resultPreview ?? '';
 
     const rawDelta = safeParams.pending_diffs_delta ?? safeParams.pendingDiffsDelta ?? 0;
@@ -2671,7 +3809,9 @@ export function createGroundedSessionEngine({
       ).slice(0, MAX_RESULT_PREVIEW_CHARS);
     }
 
-    const nextStatus = isOk ? 'COMMITTED' : 'FAILED';
+    const isEventMutating = Number(eventRow.is_mutating) === 1;
+    const isUnknownCommit = !isOk && isEventMutating && (timedOut || explicitUnknownCommit);
+    const nextStatus = isOk ? 'COMMITTED' : (isUnknownCommit ? 'UNKNOWN_COMMIT' : 'FAILED');
     let committedMutations = Number(sessionRow.committed_mutations || 0);
     let committedReads = Number(sessionRow.committed_reads || 0);
     let exploratoryReads = Number(sessionRow.exploratory_reads || 0);
@@ -2732,14 +3872,158 @@ export function createGroundedSessionEngine({
       }
     }
 
+    const rawPassedCases =
+      safeParams.passed_cases !== undefined ? safeParams.passed_cases : safeParams.passedCases;
+    const passedCases = isFiniteNumericInput(rawPassedCases) ? Number(rawPassedCases) : undefined;
+    const rawTotalCases =
+      safeParams.total_cases !== undefined ? safeParams.total_cases : safeParams.totalCases;
+    const totalCases = isFiniteNumericInput(rawTotalCases) ? Number(rawTotalCases) : undefined;
+    const resetMutationStall = Boolean(
+      safeParams.reset_mutation_stall === true || safeParams.resetMutationStall === true
+    );
+
+    const storedDriftState = safeParseJsonObject(sessionRow.drift_state_json);
+    const nextDriftState = { ...storedDriftState };
+
+    if (isEventMutating && (nextStatus === 'COMMITTED' || nextStatus === 'UNKNOWN_COMMIT')) {
+      const extraMutated = safeParams.mutated_paths ?? safeParams.mutatedPaths ?? null;
+      const touchedPaths = extractMutatedPathsFromArgs(eventArgs, extraMutated);
+      if (touchedPaths.length > 0) {
+        const mutatedSet = new Set(
+          Array.isArray(nextDriftState.sessionMutatedPaths)
+            ? nextDriftState.sessionMutatedPaths
+                .map((p) => normalizeTrackedRelPath(p))
+                .filter(Boolean)
+            : []
+        );
+        for (const tp of touchedPaths) {
+          mutatedSet.add(tp);
+        }
+        nextDriftState.sessionMutatedPaths = Array.from(mutatedSet);
+      }
+    }
+
+    const shouldEvalMutationStall =
+      (isOk && isEventMutating)
+      || typeof verificationPassed === 'boolean'
+      || Number.isFinite(Number(passedCases));
+
+    if (shouldEvalMutationStall || resetMutationStall) {
+      const priorMutStall =
+        nextDriftState.mutationStall && typeof nextDriftState.mutationStall === 'object'
+          ? nextDriftState.mutationStall
+          : {};
+      let nextMutStall = {
+        stalledStreak: normalizeNonNegativeInt(priorMutStall.stalledStreak, 0),
+        bestPassedCases: isFiniteNumericInput(priorMutStall.bestPassedCases)
+          ? Math.max(0, Math.trunc(Number(priorMutStall.bestPassedCases)))
+          : null,
+        mutationsSinceLastEval: normalizeNonNegativeInt(priorMutStall.mutationsSinceLastEval, 0),
+        stalledHolds: normalizeNonNegativeInt(priorMutStall.stalledHolds, 0)
+      };
+
+      if (shouldEvalMutationStall) {
+        const stallEval = evaluateMutationStallGuard({
+          priorState: nextMutStall,
+          isMutating: isOk && isEventMutating,
+          passedCases,
+          totalCases,
+          verificationPassed,
+          maxStalledMutations: nextDriftState.maxStalledMutations ?? 3
+        });
+        nextMutStall = stallEval.nextState;
+      }
+
+      if (resetMutationStall) {
+        nextMutStall = {
+          ...nextMutStall,
+          stalledStreak: 0,
+          mutationsSinceLastEval: 0
+        };
+      }
+
+      nextDriftState.mutationStall = nextMutStall;
+    }
+
+    const rawRegroundDigests =
+      safeParams.reground_file_digests ?? safeParams.regroundFileDigests ?? null;
+    let updatedFileDigestsJson = null;
+    let updatedFileDigestsMap = null;
+    if (
+      rawRegroundDigests
+      && typeof rawRegroundDigests === 'object'
+      && !Array.isArray(rawRegroundDigests)
+    ) {
+      const mergedDigests = { ...safeParseJsonObject(sessionRow.file_digests_json) };
+      for (const [rk, rv] of Object.entries(rawRegroundDigests)) {
+        const nk = normalizeTrackedRelPath(rk);
+        if (!nk) continue;
+        if (rv === null || rv === undefined || rv === '') {
+          delete mergedDigests[nk];
+        } else {
+          mergedDigests[nk] = String(rv);
+        }
+      }
+      updatedFileDigestsMap = mergedDigests;
+      updatedFileDigestsJson = JSON.stringify(mergedDigests);
+    }
+
+    const rawReconciledOutcome = String(
+      safeParams.reconciled_outcome ?? safeParams.reconciledOutcome ?? ''
+    ).trim().toUpperCase();
+    const readConsistency = String(
+      safeParams.read_consistency ?? safeParams.readConsistency ?? ''
+    ).trim().toUpperCase();
+    const isNonAuthoritativeRead =
+      readConsistency === 'EVENTUAL'
+      || safeParams.authoritative_read === false
+      || safeParams.authoritativeRead === false;
+    const effectiveReconciledOutcome =
+      rawReconciledOutcome === 'ALREADY_APPLIED'
+        ? 'ALREADY_APPLIED'
+        : isNonAuthoritativeRead
+          ? 'INCONCLUSIVE'
+          : rawReconciledOutcome;
+    const reconciledCallSig = String(
+      safeParams.reconciled_call_signature ?? safeParams.reconciledCallSignature ?? ''
+    ).trim();
+    const nextEventIssuesJson =
+      isOk && !isEventMutating && effectiveReconciledOutcome === 'INCONCLUSIVE'
+        ? JSON.stringify([{ code: 'RECONCILIATION_INCONCLUSIVE' }])
+        : String(eventRow.issues_json || '[]');
+
     const now = Date.now();
     db.transaction(() => {
       db.run(
         `UPDATE grounded_events
-         SET status = ?, result_preview = ?, updated_at_ms = ?
+         SET status = ?, issues_json = ?, result_preview = ?, updated_at_ms = ?
          WHERE event_id = ? AND session_id = ?`,
-        [nextStatus, truncatedPreview, now, eventRow.event_id, sessionId]
+        [nextStatus, nextEventIssuesJson, truncatedPreview, now, eventRow.event_id, sessionId]
       );
+      if (isOk && !isEventMutating && effectiveReconciledOutcome === 'ALREADY_APPLIED') {
+        const targetUcRow = reconciledCallSig
+          ? db.queryOne(
+              `SELECT event_id FROM grounded_events
+               WHERE session_id = ? AND call_signature = ? AND status = 'UNKNOWN_COMMIT'
+               ORDER BY rowid DESC LIMIT 1`,
+              [sessionId, reconciledCallSig]
+            )
+          : db.queryOne(
+              `SELECT event_id FROM grounded_events
+               WHERE session_id = ? AND status = 'UNKNOWN_COMMIT'
+               ORDER BY rowid DESC LIMIT 1`,
+              [sessionId]
+            );
+        if (targetUcRow?.event_id) {
+          db.run(
+            `UPDATE grounded_events
+             SET status = 'COMMITTED', updated_at_ms = ?
+             WHERE event_id = ? AND session_id = ?`,
+            [now, targetUcRow.event_id, sessionId]
+          );
+          committedMutations += 1;
+        }
+      }
       db.run(
         `UPDATE grounded_sessions
          SET committed_mutations = ?,
@@ -2748,6 +4032,8 @@ export function createGroundedSessionEngine({
              timeouts_with_partial_stdout = ?,
              pending_diffs_count = ?,
              latest_verification_passed = ?,
+             drift_state_json = ?,
+             file_digests_json = COALESCE(?, file_digests_json),
              updated_at_ms = ?
          WHERE session_id = ?`,
         [
@@ -2757,11 +4043,20 @@ export function createGroundedSessionEngine({
           timeoutsWithPartialStdout,
           pending_diffs_count,
           latest_verification_passed,
+          JSON.stringify(nextDriftState),
+          updatedFileDigestsJson,
           now,
           sessionId
         ]
       );
     });
+
+    if (updatedFileDigestsMap) {
+      const tracker = getOrHydrateTracker(sessionRow);
+      if (typeof tracker.seedTurnZero === 'function') {
+        tracker.seedTurnZero({ fileDigests: updatedFileDigestsMap });
+      }
+    }
 
     if (isOk) {
       const tracker = getOrHydrateTracker(sessionRow);
@@ -2773,18 +4068,34 @@ export function createGroundedSessionEngine({
       } else if (typeof tracker.clearReadMemo === 'function') {
         tracker.clearReadMemo();
       }
+    } else if (isUnknownCommit) {
+      const tracker = getOrHydrateTracker(sessionRow);
+      if (typeof tracker.clearReadMemo === 'function') {
+        tracker.clearReadMemo();
+      }
+      const targetRelPath =
+        eventArgs.relPath
+        ?? eventArgs.rel_path
+        ?? eventArgs.path
+        ?? eventArgs.file_path
+        ?? eventArgs.Path;
+      if (targetRelPath && typeof tracker.recordFileDigest === 'function') {
+        tracker.recordFileDigest(String(targetRelPath), null);
+      }
     }
 
     if (timedOut && formattedTimeout) {
       return okEnvelope(
         'krusch_grounded_outcome',
-        `Recorded TIMEOUT outcome for ${eventRow.tool_name} with preserved partial stdout`,
+        `Recorded ${nextStatus} outcome for ${eventRow.tool_name} with preserved partial stdout`,
         {
           session_id: sessionId,
           event_id: eventRow.event_id,
           status: nextStatus,
+          unknown_commit: isUnknownCommit,
           pending_diffs_count,
           latest_verification_passed,
+          mutation_stall: nextDriftState.mutationStall ?? null,
           timed_out: true,
           has_final_answer: false,
           preserved_stdout: formattedTimeout.stdout,
@@ -2800,8 +4111,10 @@ export function createGroundedSessionEngine({
         session_id: sessionId,
         event_id: eventRow.event_id,
         status: nextStatus,
+        unknown_commit: isUnknownCommit,
         pending_diffs_count,
-        latest_verification_passed
+        latest_verification_passed,
+        mutation_stall: nextDriftState.mutationStall ?? null
       }
     );
   }
@@ -2849,6 +4162,7 @@ export function createGroundedSessionEngine({
       ?? null;
 
     const verifyNudgesUsed = Number(sessionRow.verify_nudges_used || 0);
+    const storedDriftState = safeParseJsonObject(sessionRow.drift_state_json);
     const now = Date.now();
 
     // Gate 1: Real Unverified Staged Code/Disk Diffs ONLY when pendingDiffsCount > 0 (INV-GH-05)
@@ -2894,6 +4208,124 @@ export function createGroundedSessionEngine({
           scaleTier: scaleProfile.tier
         }
       );
+    }
+
+    // Gate 1.5: Upstream Source Fingerprint Drift Invalidation (`INV-GH-14`)
+    const rawCurrentDigests =
+      safeParams.current_file_digests !== undefined
+        ? safeParams.current_file_digests
+        : safeParams.currentFileDigests;
+    const rawWorkspaceDir =
+      safeParams.workspace_dir !== undefined ? safeParams.workspace_dir : safeParams.workspaceDir;
+    const hasDriftCheckInput =
+      (rawCurrentDigests !== null
+        && rawCurrentDigests !== undefined
+        && typeof rawCurrentDigests === 'object'
+        && !Array.isArray(rawCurrentDigests))
+      || (typeof rawWorkspaceDir === 'string' && rawWorkspaceDir.trim().length > 0);
+
+    if (hasDriftCheckInput) {
+      const baselineDigests = safeParseJsonObject(sessionRow.file_digests_json);
+      const sessionMutatedPaths = Array.isArray(storedDriftState.sessionMutatedPaths)
+        ? storedDriftState.sessionMutatedPaths
+        : [];
+      const drift = evaluateSourceFingerprintDrift({
+        baselineDigests,
+        currentDigests: rawCurrentDigests ?? null,
+        workspaceDir: rawWorkspaceDir ?? null,
+        sessionMutatedPaths
+      });
+
+      if (drift.drifted) {
+        const nextDriftState = {
+          ...storedDriftState,
+          staleGroundingBlocks: normalizeNonNegativeInt(storedDriftState.staleGroundingBlocks, 0) + 1
+        };
+        db.run(
+          `UPDATE grounded_sessions
+           SET verify_nudges_used = verify_nudges_used + 1,
+               latest_verification_passed = 0,
+               drift_state_json = ?,
+               updated_at_ms = ?
+           WHERE session_id = ?`,
+          [JSON.stringify(nextDriftState), now, sessionId]
+        );
+
+        return okEnvelope(
+          'krusch_grounded_verify_stop',
+          'Stop blocked: upstream source fingerprint drift requires re-grounding and re-verification',
+          {
+            allowStop: false,
+            shouldNudge: true,
+            action: 'FORCE_REVERIFY_STALE_SOURCE',
+            reason: 'STALE_GROUNDING_DRIFT',
+            driftedFiles: drift.driftedFiles,
+            nudgePrompt: drift.correctivePrompt,
+            correctivePrompt: drift.correctivePrompt,
+            scaleTier: scaleProfile.tier
+          }
+        );
+      }
+    }
+
+    // Gate 1.75: `// INFALLIBLE: <reason>` Panic & Assertion Surface Auditor (`INV-GH-15`)
+    const rawAuditedFiles =
+      safeParams.audited_files !== undefined ? safeParams.audited_files : safeParams.auditedFiles;
+    if (Array.isArray(rawAuditedFiles) && rawAuditedFiles.length > 0) {
+      /** @type {Array<object>} */
+      const allFindings = [];
+      /** @type {string[]} */
+      const prompts = [];
+      for (const entry of rawAuditedFiles) {
+        if (!entry || typeof entry !== 'object') continue;
+        const report = auditInfallibleAssertions({
+          code: entry.code ?? '',
+          filePath: entry.filePath ?? entry.file_path ?? entry.path ?? '',
+          language: entry.language ?? '',
+          requireFallibleContract:
+            entry.requireFallibleContract !== undefined
+              ? entry.requireFallibleContract
+              : entry.require_fallible_contract
+        });
+        if (!report.passed && report.findings.length > 0) {
+          allFindings.push(...report.findings);
+          if (report.correctivePrompt) {
+            prompts.push(report.correctivePrompt);
+          }
+        }
+      }
+
+      if (allFindings.length > 0) {
+        const prompt = prompts.join(' ');
+        const nextDriftState = {
+          ...storedDriftState,
+          infallibleAuditBlocks:
+            normalizeNonNegativeInt(storedDriftState.infallibleAuditBlocks, 0) + 1
+        };
+        db.run(
+          `UPDATE grounded_sessions
+           SET verify_nudges_used = verify_nudges_used + 1,
+               drift_state_json = ?,
+               updated_at_ms = ?
+           WHERE session_id = ?`,
+          [JSON.stringify(nextDriftState), now, sessionId]
+        );
+
+        return okEnvelope(
+          'krusch_grounded_verify_stop',
+          `Stop blocked by infallible assertion auditor (${allFindings.length} finding(s))`,
+          {
+            allowStop: false,
+            shouldNudge: true,
+            action: 'REJECT_UNEXPLAINED_PANIC',
+            reason: 'UNEXPLAINED_INFALLIBLE_ASSERTION',
+            infallibleFindings: allFindings,
+            nudgePrompt: prompt,
+            correctivePrompt: prompt,
+            scaleTier: scaleProfile.tier
+          }
+        );
+      }
     }
 
     // Gate 2: Zero-Turn Defect-Only Output Gate across ALL tiers (`INV-GH-05`)
@@ -3101,6 +4533,21 @@ export function createGroundedSessionEngine({
     const taintedDomains = Array.isArray(hydratedDrift.taintedDomains)
       ? hydratedDrift.taintedDomains
       : [];
+    const stalledMutationHolds = normalizeNonNegativeInt(hydratedDrift.stalledMutationHolds, 0);
+    const staleGroundingBlocks = normalizeNonNegativeInt(hydratedDrift.staleGroundingBlocks, 0);
+    const infallibleAuditBlocks = normalizeNonNegativeInt(hydratedDrift.infallibleAuditBlocks, 0);
+    const rawMutStall =
+      hydratedDrift.mutationStall && typeof hydratedDrift.mutationStall === 'object'
+        ? hydratedDrift.mutationStall
+        : {};
+    const mutationStall = {
+      stalledStreak: normalizeNonNegativeInt(rawMutStall.stalledStreak, 0),
+      bestPassedCases: isFiniteNumericInput(rawMutStall.bestPassedCases)
+        ? Math.max(0, Math.trunc(Number(rawMutStall.bestPassedCases)))
+        : null,
+      mutationsSinceLastEval: normalizeNonNegativeInt(rawMutStall.mutationsSinceLastEval, 0),
+      stalledHolds: normalizeNonNegativeInt(rawMutStall.stalledHolds, stalledMutationHolds)
+    };
     const truncationRecoveries = Number(session.truncation_recoveries || 0);
     const verifyNudgesUsed = Number(session.verify_nudges_used || 0);
     const schemaTokensSaved = Number(session.schema_tokens_saved || 0);
@@ -3111,6 +4558,12 @@ export function createGroundedSessionEngine({
       totalCommittedCalls > 0
         ? Number((exploratoryReads / totalCommittedCalls).toFixed(4))
         : 0;
+    const unknownCommits = events.filter((e) => e.status === 'UNKNOWN_COMMIT').length;
+    const unknownCommitHolds = events.filter(
+      (e) =>
+        e.status === 'HELD' &&
+        String(e.issues_json || '').includes('UNKNOWN_COMMIT_REQUIRES_RECONCILIATION')
+    ).length;
 
     return okEnvelope(
       'krusch_grounded_summary',
@@ -3127,12 +4580,18 @@ export function createGroundedSessionEngine({
           timeoutsWithPartialStdout,
           turn0DuplicatesSuppressed,
           duplicateWritesBlocked,
+          unknownCommits,
+          unknownCommitHolds,
           policyFloorBlocks,
           authDriftHolds,
           dartRepairsApplied,
           dartHolds,
           driftScore,
           taintedDomains,
+          stalledMutationHolds,
+          staleGroundingBlocks,
+          infallibleAuditBlocks,
+          mutationStall,
           truncationRecoveries,
           verifyNudgesUsed,
           schemaTokensSaved,

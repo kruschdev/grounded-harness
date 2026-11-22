@@ -106,7 +106,13 @@ export const GROUNDED_MCP_TOOLS = [
         all_tools: { type: 'array', items: { type: 'object' } },
         exposed_tools: { type: 'array', items: { type: 'object' } },
         turn0_tokens: { type: 'integer' },
-        max_duplicate_writes: { type: 'integer' }
+        max_duplicate_writes: { type: 'integer' },
+        max_stalled_mutations: {
+          type: 'integer',
+          description: 'Consecutive zero-progress verified edit cycles before STALLED_MUTATION_LOOP hold (default 3).'
+        },
+        allowed_scopes: { type: 'array', items: { type: 'string' } },
+        max_bulk_limit: { type: 'integer' }
       }
     }
   }),
@@ -114,7 +120,7 @@ export const GROUNDED_MCP_TOOLS = [
     name: 'krusch_grounded_intercept',
     title: 'Intercept Tool Call With Passive Safety & Read Memoization',
     description:
-      'Check a proposed tool call against the frozen policy floor, secret-leak guard, duplicate-write guard, read memoization cache (maxReadStreak=0), and small-model placeholder soft-holds.',
+      'Check a proposed tool call against the frozen policy floor, secret-leak guard, duplicate-write guard, mutation-stall guard (INV-GH-13), read memoization cache (maxReadStreak=0), and small-model placeholder soft-holds.',
     readOnlyHint: false,
     destructiveHint: false,
     idempotentHint: false,
@@ -129,7 +135,11 @@ export const GROUNDED_MCP_TOOLS = [
         args: { type: 'object', description: 'Tool call arguments.' },
         mutating: { type: 'boolean', description: 'Optional explicit mutability override.' },
         suppress_turn0_reads: { type: 'boolean', description: 'Short-circuit unchanged Turn-0 file reads.' },
-        block_spin_loop: { type: 'boolean', description: 'Passively block identical repeat calls via BLOCK_SPIN_LOOP.' }
+        block_spin_loop: { type: 'boolean', description: 'Passively block identical repeat calls via BLOCK_SPIN_LOOP.' },
+        allow_stalled_mutation: {
+          type: 'boolean',
+          description: 'Explicitly override STALLED_MUTATION_LOOP hold after human guidance (INV-GH-13).'
+        }
       }
     }
   }),
@@ -137,7 +147,7 @@ export const GROUNDED_MCP_TOOLS = [
     name: 'krusch_grounded_outcome',
     title: 'Record Tool Call Execution Outcome',
     description:
-      'Commit or fail a pending intercepted tool call, memoizing read previews, preserving partial stdout on timeouts, and updating staged diff verification counters.',
+      'Commit or fail a pending intercepted tool call, memoizing read previews, preserving partial stdout on timeouts, tracking passed test cases (INV-GH-13), and updating staged diff verification counters.',
     readOnlyHint: false,
     destructiveHint: false,
     idempotentHint: true,
@@ -154,7 +164,12 @@ export const GROUNDED_MCP_TOOLS = [
         timed_out: { type: 'boolean', description: 'Whether sandbox/subprocess execution timed out.' },
         partial_stdout: { type: 'string', description: 'Partial stdout captured prior to timeout.' },
         pending_diffs_delta: { type: 'integer', description: 'Change in unverified staged code/disk diffs.' },
-        verification_passed: { type: 'boolean', description: 'Whether automated verification passed.' }
+        verification_passed: { type: 'boolean', description: 'Whether automated verification passed.' },
+        passed_cases: { type: 'integer', description: 'Passing test/replay case count for INV-GH-13 progress tracking.' },
+        total_cases: { type: 'integer', description: 'Total test/replay case count for INV-GH-13 progress tracking.' },
+        reset_mutation_stall: { type: 'boolean', description: 'Reset stalled mutation streak after user clarification.' },
+        mutated_paths: { type: 'array', items: { type: 'string' }, description: 'Explicit session-mutated relative paths.' },
+        reground_file_digests: { type: 'object', description: 'Refreshed baseline SHA-256 file digests after re-grounding.' }
       }
     }
   }),
@@ -162,7 +177,7 @@ export const GROUNDED_MCP_TOOLS = [
     name: 'krusch_grounded_verify_stop',
     title: 'Verify Outer Loop Stop With Zero-Turn Defect-Only Gate',
     description:
-      'Approve zero-overhead completion when pendingDiffsCount=0 and output has 0 objective defects while blocking unverified code diffs, empty/null/NaN bailouts, truncations, raw DataFrame/numpy reprs, and leaked <tool_call> tags.',
+      'Approve zero-overhead completion when pendingDiffsCount=0 and output has 0 objective defects while blocking unverified code diffs, upstream source fingerprint drift (INV-GH-14), unexplained panics/stubs (INV-GH-15), empty/null/NaN bailouts, truncations, raw DataFrame/numpy reprs, and leaked <tool_call> tags.',
     readOnlyHint: false,
     destructiveHint: false,
     idempotentHint: false,
@@ -180,7 +195,20 @@ export const GROUNDED_MCP_TOOLS = [
         pending_diffs_count: { type: 'integer' },
         mutated_files_count: { type: 'integer' },
         latest_verification_passed: { type: 'boolean' },
-        verification_command: { type: 'string' }
+        verification_command: { type: 'string' },
+        current_file_digests: {
+          type: 'object',
+          description: 'Optional current file SHA-256 map checked against Turn-0 baseline digests (INV-GH-14).'
+        },
+        workspace_dir: {
+          type: 'string',
+          description: 'Optional workspace directory used to verify upstream baseline SHA-256 digests (INV-GH-14).'
+        },
+        audited_files: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Optional edited fallible modules audited for unexplained unwrap/panic!/process.exit/todo! (INV-GH-15).'
+        }
       }
     }
   }),

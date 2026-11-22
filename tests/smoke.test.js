@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { config } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { startGroundedMcpServer } from '../src/mcp.js';
 import { cli } from '../bin/krusch-grounded-harness.js';
@@ -65,6 +69,74 @@ test('krusch-grounded-harness HTTP API (/health, /doctor, scale-profile, session
   const summaryBody = await summaryRes.json();
   assert.equal(summaryBody.ok, true);
   assert.equal(summaryBody.data.session.status, 'COMPLETED');
+});
+
+test('SEC-01: HTTP server defaults host to 127.0.0.1 and blocks workspaceDir escapes & symlinks with 403 PATH_OUTSIDE_WORKSPACE', async (t) => {
+  assert.equal(config.host, '127.0.0.1');
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-sec01-root-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-sec01-out-'));
+  const insideSubdir = path.join(rootDir, 'sub');
+  fs.mkdirSync(insideSubdir);
+  fs.writeFileSync(path.join(insideSubdir, 'notes.md'), '# Inside\n');
+  fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'top-secret');
+  const symlinkSubdir = path.join(rootDir, 'escape-link');
+  fs.symlinkSync(outsideDir, symlinkSubdir);
+
+  const { server, close } = buildServer({ dbPath: ':memory:', workspaceRoot: rootDir });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    close();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // 1. Traversal outside workspaceRoot -> 403
+  const travRes = await fetch(`${baseUrl}/api/ground`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal: 'Probe outside', workspaceDir: outsideDir })
+  });
+  assert.equal(travRes.status, 403);
+  const travBody = await travRes.json();
+  assert.equal(travBody.ok, false);
+  assert.equal(travBody.error.code, 'PATH_OUTSIDE_WORKSPACE');
+
+  // 2. Symlink escape inside workspaceRoot -> 403 on verify-stop
+  await fetch(`${baseUrl}/api/session/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: 'sec01_sess',
+      goal: 'Verify stop containment',
+      file_digests: { 'secret.txt': '0'.repeat(64) }
+    })
+  });
+  const symRes = await fetch(`${baseUrl}/api/session/verify-stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: 'sec01_sess',
+      workspace_dir: 'escape-link',
+      assistant_text: 'Done.'
+    })
+  });
+  assert.equal(symRes.status, 403);
+  const symBody = await symRes.json();
+  assert.equal(symBody.error.code, 'PATH_OUTSIDE_WORKSPACE');
+
+  // 3. Valid contained subdirectory -> 200
+  const okRes = await fetch(`${baseUrl}/api/ground`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal: 'Ground sub', workspaceDir: 'sub' })
+  });
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json();
+  assert.equal(okBody.ok, true);
 });
 
 test('krusch-grounded-harness MCP server exposes 7 4-boolean-annotated tools and CLI doctor/bench succeed', async () => {
