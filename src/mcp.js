@@ -4,6 +4,7 @@
  * with mandatory 4-boolean annotations (`INV-STACK-03` & `INV-GH-06`).
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -273,7 +274,7 @@ export async function startGroundedMcpServer({
 
   const mcp = await createMcpServer(
     'krusch-grounded-harness',
-    '0.2.0',
+    '0.2.2',
     GROUNDED_MCP_TOOLS,
     handler,
     { connect, strictTools: true }
@@ -286,7 +287,17 @@ export async function startGroundedMcpServer({
   };
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+function resolveRealPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  resolveRealPath(fileURLToPath(import.meta.url)) === resolveRealPath(process.argv[1]);
 if (isMain) {
   await startGroundedMcpServer({ connect: true });
 }

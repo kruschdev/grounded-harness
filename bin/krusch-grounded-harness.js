@@ -443,7 +443,17 @@ export const cli = defineCli({
   }
 });
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+function resolveRealPath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  resolveRealPath(fileURLToPath(import.meta.url)) === resolveRealPath(process.argv[1]);
 if (isMain) {
   const { exitCode } = await cli.run(process.argv.slice(2));
   if (exitCode !== 0) {
