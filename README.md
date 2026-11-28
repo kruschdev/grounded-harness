@@ -5,6 +5,7 @@
 [![Zero Docker](https://img.shields.io/badge/storage-node%3Asqlite%20WAL-blue.svg?style=flat-square)](#%EF%B8%8F-tech-stack--package-exports)
 [![MCP Tools: 7 Annotated](https://img.shields.io/badge/MCP-7%20Annotated%20Tools-blueviolet.svg?style=flat-square)](#%F0%9F%94%8C-stdio-mcp-server-7-tools-inv-stack-03-annotated)
 [![DolphinBench Open-Weights 57.33% ($0.00)](https://img.shields.io/badge/DolphinBench%20Open--Weights-57.33%25%20(%240.00)-brightgreen.svg?style=flat-square)](#%F0%9F%93%8A-empirical-benchmark-results-4200-grounded--16800-total-official-dolphinbench-traces--120-adyen-dabstep-episodes)
+[![HF Harness Lens](https://img.shields.io/badge/HF_Harness_Lens-Listed-ffcc00?style=flat-square&logo=huggingface&logoColor=060913)](https://huggingface.co/spaces/harness-hub/harness-lens)
 [![AddonAudit](https://addonaudit.com/badges/dev-krusch-grounded-harness.svg)](https://addonaudit.com/addon/dev-krusch-grounded-harness/)
 
 **Standalone Turn-0 workspace grounder, duplicate-call spin-loop blocker, and zero-turn defect-only output gate for AI coding and data agents. Runs 100% locally on Node 22 `node:sqlite` (`7` MCP tools + HTTP `:3782` gateway + ESM library) with zero cloud calls.**
