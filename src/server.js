@@ -5,8 +5,11 @@ import {
   createApiServer,
   attachGracefulShutdown,
   okEnvelope,
-  errorEnvelope
+  errorEnvelope,
+  createCompositeReadinessCheck
 } from '@krusch/toolkit/http';
+import { createSecretValueMasker } from '@krusch/toolkit/security';
+import { routeMidTurnMessage, redactAndBoundSummary } from '@krusch/toolkit/grounded-harness';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from './config.js';
 import {
@@ -107,15 +110,42 @@ export function buildServer({
   const activeLogger = logger || setupLogging(serviceName, { logDir: config.logDir, console: false });
   const harness = createGroundedHarness({ dbPath, protectedPaths, extraFloorRules });
 
+  let lastSessionCount = 0;
+  const readinessCheck = createCompositeReadinessCheck(
+    [
+      {
+        name: 'sqlite',
+        required: true,
+        check: () => {
+          const row = harness.db.queryOne('SELECT COUNT(*) AS count FROM grounded_sessions');
+          lastSessionCount = Number(row?.count ?? 0);
+          return { ok: true, sessions: lastSessionCount };
+        }
+      },
+      {
+        name: 'workspace',
+        required: true,
+        check: () => {
+          const resolved = path.resolve(workspaceRoot || process.cwd());
+          fs.accessSync(resolved, fs.constants.R_OK);
+          return { ok: true, readable: true };
+        }
+      }
+    ],
+    { tool: 'krusch_grounded_readiness' }
+  );
+
   const server = createApiServer({
     serviceName,
-    version: '0.2.1',
+    version: '0.2.2',
     logger: activeLogger,
-    healthCheck: () => {
-      const row = harness.db.queryOne('SELECT COUNT(*) AS count FROM grounded_sessions');
+    healthCheck: async () => {
+      const readiness = await readinessCheck();
+      const checks = readiness.data?.checks ?? {};
       return {
-        db: 'ok',
-        sessions: Number(row?.count ?? 0)
+        ...readiness.data,
+        db: checks.sqlite === true ? 'ok' : 'error',
+        sessions: lastSessionCount
       };
     },
     routes: {
@@ -199,6 +229,36 @@ export function buildServer({
           session_id: ctx.query?.session_id ?? ctx.query?.sessionId ?? ''
         });
         respondEnvelope(ctx, res, 200);
+      },
+
+      'POST /api/session/route-turn': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+        const decision = routeMidTurnMessage(body.incoming || {}, body.liveTurn ?? null, body.prefs || {});
+        respondEnvelope(
+          ctx,
+          okEnvelope('krusch_grounded_route_turn', `Routed incoming message as ${decision.action}`, decision),
+          200
+        );
+      },
+
+      'POST /api/summary/redact': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+        const maxChars = body.maxChars ?? body.max_chars ?? 500;
+        if (typeof maxChars !== 'number' || !Number.isInteger(maxChars) || maxChars < 1) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'maxChars must be a positive integer', { field: 'maxChars' }, 'krusch_grounded_redact_summary'),
+            400
+          );
+          return;
+        }
+        const masker = body.secretEnv ? createSecretValueMasker(body.secretEnv) : null;
+        const result = redactAndBoundSummary(body.text ?? '', masker, maxChars);
+        respondEnvelope(
+          ctx,
+          okEnvelope('krusch_grounded_redact_summary', 'Redacted and bounded approval summary', result),
+          200
+        );
       }
     }
   });

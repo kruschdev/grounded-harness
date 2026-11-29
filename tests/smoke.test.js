@@ -6,6 +6,7 @@ import path from 'node:path';
 import { config } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { startGroundedMcpServer } from '../src/mcp.js';
+import { execCommandWithPartialStdout } from '../src/index.js';
 import { cli } from '../bin/krusch-grounded-harness.js';
 
 test('krusch-grounded-harness HTTP API (/health, /doctor, scale-profile, session lifecycle)', async (t) => {
@@ -224,4 +225,81 @@ test('krusch-grounded-harness MCP server exposes 7 4-boolean-annotated tools and
   assert.equal(benchRun.exitCode, 0);
   assert.equal(benchRun.result.ok, true);
   assert.equal(benchRun.result.data.profiles.length, 3);
+});
+
+test('QM + NVIDIA toolkit integration: composite readiness, route-turn, summary/redact, and load-probed secret-masked exec', async (t) => {
+  const { server, close } = buildServer({ dbPath: ':memory:' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    close();
+  });
+
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // Composite readiness preserves db='ok' and exposes structured checks
+  const healthRes = await fetch(`${baseUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.equal(healthBody.data.db, 'ok');
+  assert.equal(healthBody.data.ready, true);
+  assert.equal(healthBody.data.checks.sqlite, true);
+  assert.equal(healthBody.data.checks.workspace, true);
+
+  // Ring-0 mid-turn steering route
+  const routeRes = await fetch(`${baseUrl}/api/session/route-turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      incoming: { origin: 'human', text: '@harness, stop!', selfHandle: 'harness' },
+      liveTurn: { kind: 'run', origin: 'human', actorId: 'u1', bot: false }
+    })
+  });
+  assert.equal(routeRes.status, 200);
+  const routeBody = await routeRes.json();
+  assert.equal(routeBody.ok, true);
+  assert.equal(routeBody.data.action, 'abort_tree');
+  assert.equal(routeBody.data.keepChildrenRunning, false);
+
+  // Honest masked approval-summary truncation route
+  const sampleSecret = 'tok_sample_deploy_secret_887766';
+  const redactRes = await fetch(`${baseUrl}/api/summary/redact`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text: `deploy --token ${sampleSecret} ` + 'a'.repeat(120),
+      secretEnv: { DEPLOY_SECRET: sampleSecret },
+      maxChars: 80
+    })
+  });
+  assert.equal(redactRes.status, 200);
+  const redactBody = await redactRes.json();
+  assert.equal(redactBody.ok, true);
+  assert.equal(redactBody.data.masked, true);
+  assert.equal(redactBody.data.truncated, true);
+  assert.ok(!redactBody.data.text.includes(sampleSecret));
+  assert.ok(redactBody.data.text.includes('<redacted:DEPLOY_SECRET>'));
+  assert.match(redactBody.data.text, /\[TRUNCATED: \d+ chars omitted\]$/);
+
+  // Invalid maxChars returns 400 VALIDATION_ERROR
+  const badRedact = await fetch(`${baseUrl}/api/summary/redact`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'hi', maxChars: 0 })
+  });
+  assert.equal(badRedact.status, 400);
+
+  // Live execCommandWithPartialStdout with probeLoad + multi-encoding secret masking
+  const execRes = await execCommandWithPartialStdout(
+    `printf 'ok-line token=${sampleSecret} b64=%s\\n' "$(printf '%s' '${sampleSecret}' | base64 | tr -d '=')"`,
+    [],
+    { shell: true, probeLoad: true, secretEnv: { DEPLOY_SECRET: sampleSecret } }
+  );
+  assert.equal(execRes.ok, true);
+  assert.equal(execRes.exitCode, 0);
+  assert.ok(!execRes.stdout.includes(sampleSecret));
+  assert.ok(execRes.stdout.includes('<redacted:DEPLOY_SECRET>'));
+  assert.ok(execRes.loadSample && execRes.loadSample.memTotalMb > 0);
+  assert.ok(typeof execRes.commandMs === 'number' && execRes.commandMs >= 0);
 });

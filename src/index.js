@@ -12,7 +12,34 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
-import { okEnvelope } from '@krusch/toolkit/http';
+import { okEnvelope, createCompositeReadinessCheck } from '@krusch/toolkit/http';
+import {
+  createSecretValueMasker,
+  MaskedExecutionError,
+  mintCapabilityToken,
+  verifyCapabilityToken,
+  narrowCapabilityAuthority,
+  buildModelAttributionHeaders,
+  withModelRequestContext,
+  getModelRequestContext
+} from '@krusch/toolkit/security';
+import {
+  wrapCommandWithLoadProbe,
+  extractLoadSample,
+  formatSandboxLoadAlert,
+  routeMidTurnMessage,
+  createPeerWakeGuard,
+  redactAndBoundSummary,
+  createOneShotSoftRefusalGate,
+  detectJoinFanoutRisk,
+  createReactLoopDiscipline
+} from '@krusch/toolkit/grounded-harness';
+import {
+  escapeUntrustedPromptText,
+  quoteUntrustedBlock,
+  fuseHeterogeneousRecall,
+  computeRecallDelta
+} from '@krusch/toolkit/raw-rag';
 import {
   SCALE_TIERS,
   inferModelScaleMetadata,
@@ -110,7 +137,29 @@ export {
   inferGoalAttestedScopes,
   inspectAndRepairDartBoundaries,
   evaluateAuthorizationDrift,
-  auditTrajectoryAuthorizationDrift
+  auditTrajectoryAuthorizationDrift,
+  createCompositeReadinessCheck,
+  createSecretValueMasker,
+  MaskedExecutionError,
+  mintCapabilityToken,
+  verifyCapabilityToken,
+  narrowCapabilityAuthority,
+  buildModelAttributionHeaders,
+  withModelRequestContext,
+  getModelRequestContext,
+  wrapCommandWithLoadProbe,
+  extractLoadSample,
+  formatSandboxLoadAlert,
+  routeMidTurnMessage,
+  createPeerWakeGuard,
+  redactAndBoundSummary,
+  createOneShotSoftRefusalGate,
+  detectJoinFanoutRisk,
+  createReactLoopDiscipline,
+  escapeUntrustedPromptText,
+  quoteUntrustedBlock,
+  fuseHeterogeneousRecall,
+  computeRecallDelta
 };
 
 /**

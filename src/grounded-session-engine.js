@@ -18,6 +18,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import {
+  createSecretValueMasker
+} from '@krusch/toolkit/security';
+import {
+  wrapCommandWithLoadProbe,
+  extractLoadSample,
+  formatSandboxLoadAlert
+} from '@krusch/toolkit/grounded-harness';
+import {
   createFrozenPolicyFloor,
   evaluateTruncationPoisoningGuard,
   evaluateVerifyOnStopGuard
@@ -920,6 +928,27 @@ export async function execCommandWithPartialStdout(command, args = [], options =
       ? Math.trunc(Number(safeOpts.maxStdoutChars))
       : 8000;
   const label = safeOpts.label || String(command || 'Subprocess');
+  const probeLoad = safeOpts.probeLoad === true;
+  const masker =
+    typeof safeOpts.masker === 'function'
+      ? safeOpts.masker
+      : safeOpts.secretEnv
+        ? createSecretValueMasker(safeOpts.secretEnv)
+        : null;
+  const maskText = (val) => (masker && typeof val === 'string' ? masker(val) : val);
+
+  let spawnCmd = String(command);
+  let spawnArgs = safeArgs;
+  let spawnShell = safeOpts.shell === true;
+  if (probeLoad) {
+    const shellCmd =
+      spawnShell && spawnArgs.length === 0
+        ? spawnCmd
+        : [spawnCmd, ...spawnArgs].join(' ');
+    spawnCmd = '/bin/sh';
+    spawnArgs = ['-c', wrapCommandWithLoadProbe(shellCmd, safeOpts.loadProbeOptions)];
+    spawnShell = false;
+  }
 
   return new Promise((resolve) => {
     let stdout = '';
@@ -943,13 +972,37 @@ export async function execCommandWithPartialStdout(command, args = [], options =
       if (settled) return;
       settled = true;
       clearAllTimers();
-      resolve(payload);
+      let cleanStdout = payload.stdout ?? '';
+      let loadSample = null;
+      let commandMs = null;
+      let loadAlert = null;
+      if (probeLoad && typeof cleanStdout === 'string') {
+        const extracted = extractLoadSample(cleanStdout, safeOpts.loadProbeOptions);
+        cleanStdout = extracted.stdout;
+        loadSample = extracted.sample ?? null;
+        commandMs = extracted.commandMs ?? null;
+        loadAlert = loadSample ? formatSandboxLoadAlert(loadSample, safeOpts.loadAlertOptions) : null;
+      }
+      const maskedStdout = maskText(cleanStdout);
+      const maskedStderr = maskText(payload.stderr ?? '');
+      const maskedError = payload.error ? maskText(payload.error) : payload.error;
+      const maskedObs = maskText(
+        payload.timedOut ? payload.formattedObservation : (maskedStdout || maskedStderr || maskedError || '')
+      );
+      resolve({
+        ...payload,
+        stdout: maskedStdout,
+        stderr: maskedStderr,
+        error: maskedError,
+        formattedObservation: maskedObs,
+        ...(probeLoad ? { loadSample, commandMs, loadAlert } : {})
+      });
     };
 
     let child;
     try {
-      child = spawn(String(command), safeArgs, {
-        shell: safeOpts.shell === true,
+      child = spawn(spawnCmd, spawnArgs, {
+        shell: spawnShell,
         cwd: safeOpts.cwd,
         env: safeOpts.env,
         stdio: ['ignore', 'pipe', 'pipe']
