@@ -32,7 +32,18 @@ import {
   redactAndBoundSummary,
   createOneShotSoftRefusalGate,
   detectJoinFanoutRisk,
-  createReactLoopDiscipline
+  createReactLoopDiscipline,
+  suggestClosestNames,
+  lintAgentScriptPreflight,
+  PERF_TIMING_UNITS,
+  PERF_STRUCTURAL_UNITS,
+  PERF_BUDGET_DEFAULTS,
+  computeNearestRankPercentile,
+  summarizePerfSamples,
+  combinePerfRuns,
+  detectNoisyPerfHost,
+  evaluatePerfRegression,
+  evaluatePerfBudgetGate
 } from '@krusch/toolkit/grounded-harness';
 import {
   escapeUntrustedPromptText,
@@ -83,6 +94,7 @@ import {
   extractShellCommandsFromTrajectory,
   mineFailureTrajectories,
   verifyCandidateRulesOnTraces,
+  pruneUnusedEvolvedRules,
   synthesizeRulesWithTeacher,
   evolveRulesFromTraces
 } from './trace-rule-synthesizer.js';
@@ -130,6 +142,7 @@ export {
   extractShellCommandsFromTrajectory,
   mineFailureTrajectories,
   verifyCandidateRulesOnTraces,
+  pruneUnusedEvolvedRules,
   synthesizeRulesWithTeacher,
   evolveRulesFromTraces,
   SENSITIVE_SCOPE_DOMAINS,
@@ -156,6 +169,17 @@ export {
   createOneShotSoftRefusalGate,
   detectJoinFanoutRisk,
   createReactLoopDiscipline,
+  suggestClosestNames,
+  lintAgentScriptPreflight,
+  PERF_TIMING_UNITS,
+  PERF_STRUCTURAL_UNITS,
+  PERF_BUDGET_DEFAULTS,
+  computeNearestRankPercentile,
+  summarizePerfSamples,
+  combinePerfRuns,
+  detectNoisyPerfHost,
+  evaluatePerfRegression,
+  evaluatePerfBudgetGate,
   escapeUntrustedPromptText,
   quoteUntrustedBlock,
   fuseHeterogeneousRecall,

@@ -9,7 +9,12 @@ import {
   createCompositeReadinessCheck
 } from '@krusch/toolkit/http';
 import { createSecretValueMasker } from '@krusch/toolkit/security';
-import { routeMidTurnMessage, redactAndBoundSummary } from '@krusch/toolkit/grounded-harness';
+import {
+  routeMidTurnMessage,
+  redactAndBoundSummary,
+  lintAgentScriptPreflight,
+  evaluatePerfBudgetGate
+} from '@krusch/toolkit/grounded-harness';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from './config.js';
 import {
@@ -259,6 +264,78 @@ export function buildServer({
           okEnvelope('krusch_grounded_redact_summary', 'Redacted and bounded approval summary', result),
           200
         );
+      },
+
+      'POST /api/script/preflight': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (typeof body.source !== 'string') {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'source must be a string', { field: 'source' }, 'krusch_grounded_script_preflight'),
+            400
+          );
+          return;
+        }
+        const rawOpts = body.options && typeof body.options === 'object' && !Array.isArray(body.options) ? body.options : body;
+        const safeOpts = {};
+        if (Array.isArray(rawOpts.allowedImports) && rawOpts.allowedImports.every((v) => typeof v === 'string')) {
+          safeOpts.allowedImports = rawOpts.allowedImports;
+        }
+        if (typeof rawOpts.checkDefaultForbidden === 'boolean') safeOpts.checkDefaultForbidden = rawOpts.checkDefaultForbidden;
+        if (typeof rawOpts.requiredImportFrom === 'string') safeOpts.requiredImportFrom = rawOpts.requiredImportFrom;
+        if (typeof rawOpts.requiredImportSymbol === 'string') safeOpts.requiredImportSymbol = rawOpts.requiredImportSymbol;
+        if (Array.isArray(rawOpts.allowedKinds) && rawOpts.allowedKinds.every((v) => typeof v === 'string')) {
+          safeOpts.allowedKinds = rawOpts.allowedKinds;
+        }
+        if (rawOpts.kitNamespaces && typeof rawOpts.kitNamespaces === 'object' && !Array.isArray(rawOpts.kitNamespaces)) {
+          safeOpts.kitNamespaces = rawOpts.kitNamespaces;
+        }
+        if (typeof rawOpts.kitModule === 'string') safeOpts.kitModule = rawOpts.kitModule;
+        if (typeof rawOpts.requireKitImport === 'boolean') safeOpts.requireKitImport = rawOpts.requireKitImport;
+        if (typeof rawOpts.skipArrayPrototype === 'boolean') safeOpts.skipArrayPrototype = rawOpts.skipArrayPrototype;
+        if (typeof rawOpts.referenceHint === 'string') safeOpts.referenceHint = rawOpts.referenceHint;
+        if (Array.isArray(rawOpts.validCommands) && rawOpts.validCommands.every((v) => typeof v === 'string')) {
+          safeOpts.validCommands = rawOpts.validCommands;
+        }
+        if (rawOpts.reads && typeof rawOpts.reads === 'object' && !Array.isArray(rawOpts.reads)) {
+          safeOpts.reads = rawOpts.reads;
+        }
+        const report = lintAgentScriptPreflight(body.source, safeOpts);
+        respondEnvelope(
+          ctx,
+          okEnvelope('krusch_grounded_script_preflight', report.summary, report),
+          200
+        );
+      },
+
+      'POST /api/perf/budget-gate': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (!body.budgets || typeof body.budgets !== 'object' || Array.isArray(body.budgets) || !body.budgets.metrics || typeof body.budgets.metrics !== 'object') {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'budgets.metrics object is required', { field: 'budgets' }, 'krusch_grounded_perf_budget_gate'),
+            400
+          );
+          return;
+        }
+        try {
+          const report = evaluatePerfBudgetGate(body);
+          respondEnvelope(
+            ctx,
+            okEnvelope(
+              'krusch_grounded_perf_budget_gate',
+              report.ok ? `Perf budget gate PASSED (${report.mode})` : `Perf budget gate FAILED (${report.failures.length} failure(s))`,
+              report
+            ),
+            200
+          );
+        } catch (err) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid perf budget gate input', null, 'krusch_grounded_perf_budget_gate'),
+            400
+          );
+        }
       }
     }
   });

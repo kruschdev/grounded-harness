@@ -7,6 +7,7 @@ import {
   extractShellCommandsFromTrajectory,
   mineFailureTrajectories,
   verifyCandidateRulesOnTraces,
+  pruneUnusedEvolvedRules,
   evolveRulesFromTraces,
   createGroundedHarness
 } from '../src/index.js';
@@ -315,5 +316,62 @@ describe('Meta-Harness Failure-Trace Rule Synthesizer & Runtime Gate (INV-GH-11)
     } finally {
       harness.close();
     }
+  });
+
+  test('pruneUnusedEvolvedRules discards rules idle across N consecutive trajectory windows while keeping active/protected rules', async () => {
+    const rules = [
+      ...DEFAULT_EVOLVED_HARNESS_RULES,
+      {
+        id: 'GH-STALE-99',
+        action: SYNTHESIZED_RULE_ACTIONS.HOLD_TOOL_PATTERN,
+        commandRegex: '^\\s*obscure_legacy_tool\\s+--spin\\b'
+      }
+    ];
+
+    const windows = [
+      ['node --test tests/a.test.js', 'echo "Task completed successfully"'],
+      ['pytest -q', 'git status'],
+      ['node -e "const x = 1; console.log(x)"', 'echo "Final verification: all green"']
+    ];
+
+    const pruned = pruneUnusedEvolvedRules(rules, {
+      trajectoryWindows: windows,
+      maxUnusedWindows: 3,
+      protectRuleIds: ['GH-EVO-02']
+    });
+
+    assert.equal(pruned.prunedRules.some((r) => r.id === 'GH-STALE-99'), true);
+    assert.equal(pruned.prunedRules.some((r) => r.id === 'GH-EVO-01'), true, 'Unexercised rollback rule across 3 windows must be pruned');
+    assert.equal(pruned.retainedRules.some((r) => r.id === 'GH-EVO-03'), true, 'Active inline-verify rule matched in windows 1-3 must survive');
+    assert.equal(pruned.retainedRules.some((r) => r.id === 'GH-EVO-04'), true, 'Active echo-loop rule matched in window 3 must survive');
+    assert.equal(pruned.retainedRules.some((r) => r.id === 'GH-EVO-02'), true, 'Explicitly protected rule must survive');
+
+    // Validates toolPattern regex & respects tool-scoped structured window entries
+    const toolScoped = pruneUnusedEvolvedRules(
+      [
+        {
+          id: 'GH-BAD-TOOL',
+          action: SYNTHESIZED_RULE_ACTIONS.HOLD_TOOL_PATTERN,
+          toolPattern: '([unclosed',
+          commandRegex: '^\\s*pytest\\s+-q$'
+        },
+        {
+          id: 'GH-BASH-ONLY',
+          action: SYNTHESIZED_RULE_ACTIONS.HOLD_TOOL_PATTERN,
+          toolPattern: '^bash$',
+          commandRegex: '^\\s*pytest\\s+-q$'
+        }
+      ],
+      {
+        trajectoryWindows: [
+          [{ tool: 'read_file', command: 'pytest -q' }],
+          [{ tool: 'read_file', command: 'pytest -q' }]
+        ],
+        maxUnusedWindows: 2
+      }
+    );
+    assert.equal(toolScoped.prunedRules.length, 2);
+    assert.equal(toolScoped.prunedRules.find((r) => r.id === 'GH-BAD-TOOL')?.status, 'PRUNED_INVALID_REGEX');
+    assert.equal(toolScoped.prunedRules.find((r) => r.id === 'GH-BASH-ONLY')?.status, 'PRUNED_UNUSED_ACROSS_WINDOWS');
   });
 });

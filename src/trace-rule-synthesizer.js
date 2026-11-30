@@ -745,6 +745,121 @@ export function verifyCandidateRulesOnTraces(
   };
 }
 
+/**
+ * Skill/Rule Deletion Pass across N consecutive trajectory windows (arXiv:2611.28244):
+ * Discards evolved rules that record 0 matches across the most recent `maxUnusedWindows`
+ * consecutive trajectory command windows while keeping actively exercised rules.
+ *
+ * @param {Array<object>} [rules=[]]
+ * @param {object} [options={}]
+ * @param {Array<string[]>} [options.trajectoryWindows=[]]
+ * @param {number} [options.maxUnusedWindows=3]
+ * @param {string[]} [options.protectRuleIds=[]]
+ */
+export function pruneUnusedEvolvedRules(
+  rules = [],
+  {
+    trajectoryWindows = [],
+    maxUnusedWindows = 3,
+    protectRuleIds = []
+  } = {}
+) {
+  const safeMaxIdle = Math.max(1, Math.trunc(Number(maxUnusedWindows ?? 3) || 3));
+  const windows = Array.isArray(trajectoryWindows) ? trajectoryWindows : [];
+  const protectedSet = new Set(Array.isArray(protectRuleIds) ? protectRuleIds.map(String) : []);
+
+  if (windows.length < safeMaxIdle) {
+    return {
+      retainedRules: Array.isArray(rules) ? [...rules] : [],
+      prunedRules: [],
+      summary: {
+        evaluatedCount: Array.isArray(rules) ? rules.length : 0,
+        retainedCount: Array.isArray(rules) ? rules.length : 0,
+        prunedCount: 0,
+        windowCount: windows.length,
+        maxUnusedWindows: safeMaxIdle
+      }
+    };
+  }
+
+  const retainedRules = [];
+  const prunedRules = [];
+
+  for (const rule of Array.isArray(rules) ? rules : []) {
+    if (!rule || typeof rule !== 'object') continue;
+    const id = String(rule.id || '');
+    if (protectedSet.has(id)) {
+      retainedRules.push(rule);
+      continue;
+    }
+
+    const toolComp = compileSafeRuleRegex(
+      String(rule.toolPattern || '^(?:bash|sh|shell|run_command|exec)$'),
+      'i'
+    );
+    const cmdComp = compileSafeRuleRegex(String(rule.commandRegex || ''), 'i');
+    const excludeComp = rule.excludeRegex ? compileSafeRuleRegex(String(rule.excludeRegex), 'i') : { ok: true, regex: null };
+    if (!toolComp.ok || !cmdComp.ok || !excludeComp.ok) {
+      prunedRules.push({
+        ...rule,
+        status: 'PRUNED_INVALID_REGEX',
+        trailingIdleWindows: windows.length
+      });
+      continue;
+    }
+
+    let trailingIdleWindows = 0;
+    for (let w = windows.length - 1; w >= 0; w -= 1) {
+      const cmds = Array.isArray(windows[w]) ? windows[w] : [];
+      const matchedInWindow = cmds.some((entry) => {
+        const toolName =
+          entry && typeof entry === 'object' ? String(entry.tool || entry.tool_name || 'bash') : 'bash';
+        const cmdText =
+          typeof entry === 'string'
+            ? entry
+            : entry && typeof entry === 'object' && typeof entry.command === 'string'
+              ? entry.command
+              : null;
+        if (cmdText === null) return false;
+        return (
+          toolComp.regex.test(toolName) &&
+          cmdComp.regex.test(cmdText) &&
+          !(excludeComp.regex && excludeComp.regex.test(cmdText))
+        );
+      });
+      if (matchedInWindow) {
+        break;
+      }
+      trailingIdleWindows += 1;
+    }
+
+    if (trailingIdleWindows >= safeMaxIdle) {
+      prunedRules.push({
+        ...rule,
+        status: 'PRUNED_UNUSED_ACROSS_WINDOWS',
+        trailingIdleWindows
+      });
+    } else {
+      retainedRules.push({
+        ...rule,
+        trailingIdleWindows
+      });
+    }
+  }
+
+  return {
+    retainedRules,
+    prunedRules,
+    summary: {
+      evaluatedCount: retainedRules.length + prunedRules.length,
+      retainedCount: retainedRules.length,
+      prunedCount: prunedRules.length,
+      windowCount: windows.length,
+      maxUnusedWindows: safeMaxIdle
+    }
+  };
+}
+
 function normalizeOllamaApiUrl(rawHost = '') {
   const base = String(
     rawHost
@@ -877,6 +992,18 @@ export async function evolveRulesFromTraces(options = {}) {
     failureTaxonomy: mined.data.failureTaxonomy
   });
 
+  let finalAcceptedRules = verified.acceptedRules;
+  let prunedUnusedRules = [];
+  if (Array.isArray(options.trajectoryWindows) && options.trajectoryWindows.length > 0) {
+    const prunePass = pruneUnusedEvolvedRules(finalAcceptedRules, {
+      trajectoryWindows: options.trajectoryWindows,
+      maxUnusedWindows: options.maxUnusedWindows ?? 3,
+      protectRuleIds: options.protectRuleIds || []
+    });
+    finalAcceptedRules = prunePass.retainedRules;
+    prunedUnusedRules = prunePass.prunedRules;
+  }
+
   if (options.outputPath) {
     const resolvedOut = path.resolve(options.outputPath);
     fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
@@ -887,8 +1014,9 @@ export async function evolveRulesFromTraces(options = {}) {
           generatedAt: new Date().toISOString(),
           sourceEpisodes: mined.data.totalEpisodes,
           teacherModel: teacherResult.ok ? teacherResult.model : null,
-          acceptedRules: verified.acceptedRules,
-          rejectedRules: verified.rejectedRules
+          acceptedRules: finalAcceptedRules,
+          rejectedRules: verified.rejectedRules,
+          prunedUnusedRules
         },
         null,
         2
@@ -899,7 +1027,7 @@ export async function evolveRulesFromTraces(options = {}) {
 
   return okEnvelope(
     'krusch_evolve_harness_rules',
-    `Evolved ${verified.acceptedRules.length} verified harness rule(s) (${verified.rejectedRules.length} rejected by holdout gate) from ${mined.data.totalEpisodes} trace(s)`,
+    `Evolved ${finalAcceptedRules.length} verified harness rule(s) (${verified.rejectedRules.length} rejected by holdout gate, ${prunedUnusedRules.length} pruned as unused) from ${mined.data.totalEpisodes} trace(s)`,
     {
       mining: {
         totalEpisodes: mined.data.totalEpisodes,
@@ -916,8 +1044,9 @@ export async function evolveRulesFromTraces(options = {}) {
         proposedCount: teacherResult.rules.length,
         error: teacherResult.error
       },
-      acceptedRules: verified.acceptedRules,
+      acceptedRules: finalAcceptedRules,
       rejectedRules: verified.rejectedRules,
+      prunedUnusedRules,
       verificationSummary: verified.verificationSummary,
       outputPath: options.outputPath ? path.resolve(options.outputPath) : null
     }

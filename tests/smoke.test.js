@@ -6,7 +6,11 @@ import path from 'node:path';
 import { config } from '../src/config.js';
 import { buildServer } from '../src/server.js';
 import { startGroundedMcpServer } from '../src/mcp.js';
-import { execCommandWithPartialStdout } from '../src/index.js';
+import {
+  execCommandWithPartialStdout,
+  lintAgentScriptPreflight,
+  evaluatePerfBudgetGate
+} from '../src/index.js';
 import { cli } from '../bin/krusch-grounded-harness.js';
 
 test('krusch-grounded-harness HTTP API (/health, /doctor, scale-profile, session lifecycle)', async (t) => {
@@ -302,4 +306,115 @@ test('QM + NVIDIA toolkit integration: composite readiness, route-turn, summary/
   assert.ok(execRes.stdout.includes('<redacted:DEPLOY_SECRET>'));
   assert.ok(execRes.loadSample && execRes.loadSample.memTotalMb > 0);
   assert.ok(typeof execRes.commandMs === 'number' && execRes.commandMs >= 0);
+});
+
+test('MutinyBIM toolkit integration: POST /api/script/preflight & POST /api/perf/budget-gate + barrel re-exports', async (t) => {
+  assert.equal(typeof lintAgentScriptPreflight, 'function');
+  assert.equal(typeof evaluatePerfBudgetGate, 'function');
+
+  const { server, close } = buildServer({ dbPath: ':memory:' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    close();
+  });
+
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  // 1. Clean agent script passes pre-flight lint
+  const okLintRes = await fetch(`${baseUrl}/api/script/preflight`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source: 'import { kit } from "@app/kit";\nexport default { kind: "read", run() { return kit.listWalls(); } };\n',
+      options: {
+        allowedImports: ['@app/kit'],
+        allowedKinds: ['read', 'write'],
+        kitModule: '@app/kit',
+        kitNamespaces: { kit: ['listWalls', 'createWall'] }
+      }
+    })
+  });
+  assert.equal(okLintRes.status, 200);
+  const okLintBody = await okLintRes.json();
+  assert.equal(okLintBody.ok, true);
+  assert.equal(okLintBody.data.ok, true);
+  assert.equal(okLintBody.data.errors.length, 0);
+
+  // 2. Typo in kit call + forbidden eval caught with closest-name suggestion
+  const badLintRes = await fetch(`${baseUrl}/api/script/preflight`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source: 'import { kit } from "@app/kit";\nexport default { kind: "read", run() { eval("1"); return kit.listWall(); } };\n',
+      options: {
+        allowedImports: ['@app/kit'],
+        allowedKinds: ['read', 'write'],
+        kitModule: '@app/kit',
+        kitNamespaces: { kit: ['listWalls', 'createWall'] }
+      }
+    })
+  });
+  assert.equal(badLintRes.status, 200);
+  const badLintBody = await badLintRes.json();
+  assert.equal(badLintBody.ok, true);
+  assert.equal(badLintBody.data.ok, false);
+  assert.ok(badLintBody.data.errors.some((e) => e.rule === 'source'));
+  const kitWarn = badLintBody.data.warnings.find((w) => w.rule === 'kit');
+  assert.ok(kitWarn);
+  assert.ok(kitWarn.suggestions.includes('kit.listWalls'));
+
+  // 3. Missing source fails with 400 VALIDATION_ERROR
+  const invalidLintRes = await fetch(`${baseUrl}/api/script/preflight`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: 42 })
+  });
+  assert.equal(invalidLintRes.status, 400);
+
+  // 4. Perf budget gate passes healthy run and flags exceeded budget
+  const budgets = {
+    regression: { defaults: { ms: { rel: { p50: 0.25, p95: 0.5 }, absFloor: 5 } } },
+    metrics: { 'ground.turn0': { unit: 'ms', p50: 50, p95: 100 } }
+  };
+  const passGateRes = await fetch(`${baseUrl}/api/perf/budget-gate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      budgets,
+      mode: 'absolute',
+      host: { cpu: 'Xeon', cores: 16, memoryGB: 64, freeMemoryGB: 32, loadAvg1m: 1.0, hardwareClass: 'xeon-16c-64g', noisy: false },
+      runs: { 'ground.turn0': [{ p50: 18, p95: 32, n: 5 }] }
+    })
+  });
+  assert.equal(passGateRes.status, 200);
+  const passGateBody = await passGateRes.json();
+  assert.equal(passGateBody.ok, true);
+  assert.equal(passGateBody.data.ok, true);
+  assert.equal(passGateBody.data.metrics['ground.turn0'].verdict, 'PASS');
+
+  const failGateRes = await fetch(`${baseUrl}/api/perf/budget-gate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      budgets,
+      mode: 'absolute',
+      host: { cpu: 'Xeon', cores: 16, memoryGB: 64, freeMemoryGB: 32, loadAvg1m: 1.0, hardwareClass: 'xeon-16c-64g', noisy: false },
+      runs: { 'ground.turn0': [{ p50: 95, p95: 140, n: 5 }] }
+    })
+  });
+  assert.equal(failGateRes.status, 200);
+  const failGateBody = await failGateRes.json();
+  assert.equal(failGateBody.ok, true);
+  assert.equal(failGateBody.data.ok, false);
+  assert.equal(failGateBody.data.metrics['ground.turn0'].blocking, true);
+
+  // 5. Missing budgets fails with 400 VALIDATION_ERROR
+  const badGateRes = await fetch(`${baseUrl}/api/perf/budget-gate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  assert.equal(badGateRes.status, 400);
 });

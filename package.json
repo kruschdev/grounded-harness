@@ -67,7 +67,7 @@
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
-    "@krusch/toolkit": "https://github.com/kruschdev/toolkit/archive/2fd408f283c173efbcfced550d2f737d2eb600ae.tar.gz"
+    "@krusch/toolkit": "https://github.com/kruschdev/toolkit/archive/19b472dce405d548d704aafe6e2ad6cb2039414d.tar.gz"
   },
   "overrides": {
     "fast-uri": "^4.2.3",
