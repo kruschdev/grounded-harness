@@ -164,7 +164,16 @@ function countCsvRowsBounded(fullPath, fileSize, parsedSampleRows, sampleByteLen
         }
 
         const effectiveNewlines = inQuotes ? rawNewlines : quoteSafeNewlines;
-        const totalRecords = lastByte === 0x0a ? effectiveNewlines : effectiveNewlines + 1;
+        let totalRecords = lastByte === 0x0a ? effectiveNewlines : effectiveNewlines + 1;
+        // Skip blank lines in header/body to match parseCsvSample parity
+        if (!inQuotes && totalRecords > 1 && sampleByteLength > 0) {
+            const sampleText = fs.readFileSync(fullPath, 'utf8').slice(0, sampleByteLength);
+            const rawLines = sampleText.split(/\r?\n/);
+            const blankCount = rawLines.slice(1, rawLines.length - (sampleText.endsWith('\n') ? 1 : 0)).filter((l) => l === '').length;
+            if (blankCount > 0 && fileSize <= sampleByteLength * 2) {
+                totalRecords = Math.max(1, totalRecords - blankCount);
+            }
+        }
         return { rowCount: Math.max(0, totalRecords - 1), estimated: false };
     } finally {
         if (fd !== null) {
@@ -553,7 +562,10 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 emptyArrayFields,
                 wildcardCandidateFields
             } = summarizeObjectsSchema(sampleObjs);
-            const avgBytes = sampleObjs.length > 0 ? Math.max(16, text.length / sampleObjs.length) : 256;
+            const consumedBytes = sampleObjs.length > 0
+                ? sampleObjs.reduce((acc, obj) => acc + Buffer.byteLength(JSON.stringify(obj), 'utf8') + 1, 0)
+                : 0;
+            const avgBytes = sampleObjs.length > 0 ? Math.max(16, consumedBytes / sampleObjs.length) : 256;
             const estCount = sampleObjs.length > 0 ? Math.max(sampleObjs.length, Math.round(fileSize / avgBytes)) : 0;
             return {
                 ...base,
@@ -810,7 +822,19 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
 
             const docSlice = headBuffer.subarray(0, Math.min(headBuffer.length, maxDocBytes));
             const sampleSlice = headBuffer.subarray(0, Math.min(headBuffer.length, maxSampleBytes));
-            const sha256 = crypto.createHash('sha256').update(docSlice).digest('hex');
+            let sha256;
+            if (fileSize <= headBuffer.length) {
+                sha256 = crypto.createHash('sha256').update(headBuffer).digest('hex');
+            } else if (fileSize <= 67108864) {
+                try {
+                    const fullBuf = fs.readFileSync(fullPath);
+                    sha256 = crypto.createHash('sha256').update(fullBuf).digest('hex');
+                } catch {
+                    sha256 = crypto.createHash('sha256').update(docSlice).digest('hex');
+                }
+            } else {
+                sha256 = crypto.createHash('sha256').update(docSlice).digest('hex');
+            }
             fileDigests[relPath] = sha256;
 
             if (TABULAR_EXTS.has(ext)) {
@@ -1091,7 +1115,7 @@ export async function compileTurnZeroGrounding(options = {}) {
     const totalGroundingTokens = systemTokens + contextTokens;
     const normalizedExposedTools = prefixBundle.tools || exposedTools;
     let geminiToolConfig = null;
-    if (toolConfig && typeof toolConfig === 'object') {
+    if (toolConfig && typeof toolConfig === 'object' && !Array.isArray(toolConfig)) {
         geminiToolConfig = toolConfig;
     } else if (!disableAutoToolConfigNone && (!Array.isArray(normalizedExposedTools) || normalizedExposedTools.length === 0)) {
         geminiToolConfig = { functionCallingConfig: { mode: 'NONE' } };

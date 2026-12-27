@@ -961,7 +961,12 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       const existing = getVerifiedConfig({ scaleTier: resolvedTier, taskTrait: cleanTrait });
       if (existing) {
         const recheck = validateComponentSelection(existing.selectedComponents, resolvedTier);
-        if (recheck.rejectedComponents.length === 0 && recheck.selectedComponents.length > 0) {
+        const sameSpec =
+          JSON.stringify(recheck.mergedSpec ?? {}) === JSON.stringify(existing.mergedSpec ?? {});
+        const sameMembers =
+          recheck.selectedComponents.length === existing.selectedComponents.length &&
+          recheck.selectedComponents.every((c, idx) => c === existing.selectedComponents[idx]);
+        if (recheck.rejectedComponents.length === 0 && recheck.selectedComponents.length > 0 && sameSpec && sameMembers) {
           return {
             ...existing,
             reusedVerifiedConfig: true,

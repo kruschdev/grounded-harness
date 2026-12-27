@@ -4044,13 +4044,30 @@ export function createGroundedSessionEngine({
         initialChunkIds: seenChunkIds,
         initialFileDigests: fileDigests
       });
-      const committedReads = db.query(
-        `SELECT call_signature, result_preview, step
+      const lastMutation = db.queryOne(
+        `SELECT created_at_ms, rowid AS rid
          FROM grounded_events
-         WHERE session_id = ? AND is_mutating = 0 AND status = 'COMMITTED'
-         ORDER BY created_at_ms ASC, rowid ASC`,
+         WHERE session_id = ? AND is_mutating = 1 AND status IN ('COMMITTED', 'UNKNOWN_COMMIT')
+         ORDER BY created_at_ms DESC, rowid DESC
+         LIMIT 1`,
         [sessionId]
       );
+      const committedReads = lastMutation
+        ? db.query(
+            `SELECT call_signature, result_preview, step
+             FROM grounded_events
+             WHERE session_id = ? AND is_mutating = 0 AND status = 'COMMITTED'
+               AND (created_at_ms > ? OR (created_at_ms = ? AND rowid > ?))
+             ORDER BY created_at_ms ASC, rowid ASC`,
+            [sessionId, Number(lastMutation.created_at_ms), Number(lastMutation.created_at_ms), Number(lastMutation.rid)]
+          )
+        : db.query(
+            `SELECT call_signature, result_preview, step
+             FROM grounded_events
+             WHERE session_id = ? AND is_mutating = 0 AND status = 'COMMITTED'
+             ORDER BY created_at_ms ASC, rowid ASC`,
+            [sessionId]
+          );
       for (const row of committedReads) {
         if (row.call_signature) {
           tracker.recordReadMemo(String(row.call_signature), {
@@ -4058,6 +4075,10 @@ export function createGroundedSessionEngine({
             step: Number(row.step ?? 0)
           });
         }
+      }
+      if (trackers.size >= 512) {
+        const oldestKey = trackers.keys().next().value;
+        if (oldestKey !== undefined) trackers.delete(oldestKey);
       }
       trackers.set(sessionId, tracker);
     } else {
@@ -5947,7 +5968,8 @@ export function createGroundedSessionEngine({
       timeoutsWithPartialStdout += 1;
     }
 
-    if (effectiveOk) {
+    const mutatingWriteConfirmed = isOk && Number(eventRow.is_mutating) === 1;
+    if (effectiveOk || mutatingWriteConfirmed) {
       if (Number(eventRow.is_mutating) === 1) {
         committedMutations += 1;
         const exemptCleanupDiff =
@@ -6246,6 +6268,11 @@ export function createGroundedSessionEngine({
       } else if (typeof tracker.clearReadMemo === 'function') {
         tracker.clearReadMemo();
       }
+    } else if (mutatingWriteConfirmed) {
+      const tracker = getOrHydrateTracker(sessionRow);
+      if (typeof tracker.clearReadMemo === 'function') {
+        tracker.clearReadMemo();
+      }
     } else if (isUnknownCommit) {
       const tracker = getOrHydrateTracker(sessionRow);
       if (typeof tracker.clearReadMemo === 'function') {
@@ -6359,6 +6386,7 @@ export function createGroundedSessionEngine({
       for (const k of ruleStreaks.keys()) {
         if (k.startsWith(prefix)) ruleStreaks.delete(k);
       }
+      trackers.delete(sessionId);
     };
     const now = Date.now();
 

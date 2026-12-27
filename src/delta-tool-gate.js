@@ -586,7 +586,15 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       }
     } else if (stepType === 'function_call' || stepType === 'function_result') {
       const fnName = String(step.name ?? '').trim();
-      if (fnName && deferredSet.has(fnName) && !loadedSet.has(fnName)) {
+      if (stepType === 'function_result' && (fnName === 'tool_search' || fnName === 'search_tools' || fnName === 'resolve_client_tool_search')) {
+        const loadedEntries = Array.isArray(step.result) ? step.result : [];
+        for (const entry of loadedEntries) {
+          if (entry && typeof entry === 'object' && entry.type === 'function') {
+            const loadedName = extractToolIdentifier(entry);
+            if (loadedName) loadedSet.add(loadedName);
+          }
+        }
+      } else if (fnName && deferredSet.has(fnName) && !loadedSet.has(fnName)) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,
