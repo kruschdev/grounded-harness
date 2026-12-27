@@ -718,6 +718,7 @@ export function mineFailureTrajectories({
   let hydratedTrajFiles = 0;
 
   for (const row of allRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
     const trajPath = locateTrajectoryFile(row, trajDirs);
     let steps = [];
     if (trajPath) {

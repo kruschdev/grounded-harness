@@ -733,7 +733,7 @@ export function inspectOutputDefects(input = {}) {
     let isBailout = false;
     if (val === null || val === undefined) {
       isBailout = true;
-    } else if (typeof val === 'number' && Number.isNaN(val)) {
+    } else if (typeof val === 'number' && !Number.isFinite(val)) {
       isBailout = true;
     } else if (Array.isArray(val) && val.length === 0) {
       isBailout = true;
@@ -759,15 +759,15 @@ export function inspectOutputDefects(input = {}) {
   }
 
   // 4. RAW_DATAFRAME_OR_NUMPY_REPR
+  const candidateJsonStr =
+    candidateAnswer !== undefined && candidateAnswer !== null && typeof candidateAnswer === 'object'
+      ? safeSerializeLiteralArgs(candidateAnswer, 32768)
+      : '';
   const candidateStr =
     candidateAnswer !== undefined && candidateAnswer !== null
       ? (typeof candidateAnswer === 'string'
         ? candidateAnswer
-        : String(candidateAnswer))
-      : '';
-  const candidateJsonStr =
-    candidateAnswer !== undefined && candidateAnswer !== null && typeof candidateAnswer === 'object'
-      ? safeSerializeLiteralArgs(candidateAnswer, 32768)
+        : (typeof candidateAnswer === 'object' ? candidateJsonStr : String(candidateAnswer)))
       : '';
   const strippedProseText = text
     .replace(/```[\s\S]*?```/g, '\n')
@@ -900,16 +900,54 @@ export function formatTimeoutWithPartialStdout({
 
 function appendBoundedStreamText(current, chunkStr, maxBytes) {
   const next = current + chunkStr;
-  if (Buffer.byteLength(next, 'utf8') <= maxBytes) {
+  const budget = Math.max(0, Number.isFinite(Number(maxBytes)) ? Math.floor(Number(maxBytes)) : 0);
+  if (budget === 0) {
+    return '';
+  }
+  const nextBytes = Buffer.byteLength(next, 'utf8');
+  if (nextBytes <= budget) {
     return next;
   }
-  // Preserve both head and latest tail within maxBytes character approximation
-  const maxChars = Math.max(64, maxBytes);
-  if (next.length <= maxChars) {
-    return next;
+  const slicePrefixBytes = (str, limit) => {
+    let used = 0;
+    let out = '';
+    for (const ch of str) {
+      const b = Buffer.byteLength(ch, 'utf8');
+      if (used + b > limit) break;
+      out += ch;
+      used += b;
+    }
+    return out;
+  };
+  const sliceSuffixBytes = (str, limit) => {
+    if (limit <= 0 || str.length === 0) return '';
+    let used = 0;
+    let idx = str.length;
+    while (idx > 0) {
+      let start = idx - 1;
+      const cu = str.charCodeAt(start);
+      if (cu >= 0xdc00 && cu <= 0xdfff && start > 0) {
+        const prev = str.charCodeAt(start - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) {
+          start -= 1;
+        }
+      }
+      const ch = str.slice(start, idx);
+      const b = Buffer.byteLength(ch, 'utf8');
+      if (used + b > limit) break;
+      used += b;
+      idx = start;
+    }
+    return str.slice(idx);
+  };
+  if (budget === 1) {
+    return slicePrefixBytes(next, 1);
   }
-  const half = Math.floor(maxChars / 2);
-  return `${next.slice(0, half)}\n${next.slice(next.length - half)}`;
+  const sep = '\n';
+  const avail = Math.max(0, budget - Buffer.byteLength(sep, 'utf8'));
+  const headBudget = Math.floor(avail / 2);
+  const tailBudget = avail - headBudget;
+  return `${slicePrefixBytes(next, headBudget)}${sep}${sliceSuffixBytes(next, tailBudget)}`;
 }
 
 /**
@@ -1720,6 +1758,10 @@ export function evaluateMutationStallGuard(options = {}) {
     } else if (prevBest === null && prevMutations === 0 && isMutating !== true) {
       bestPassedCases = numericPassed ?? 0;
       stalledStreak = 0;
+      mutationsSinceLastEval = 0;
+    } else if (prevMutations === 0 && isMutating !== true) {
+      stalledStreak = prevStreak;
+      bestPassedCases = prevBest !== null && numericPassed !== null ? Math.max(prevBest, numericPassed) : prevBest;
       mutationsSinceLastEval = 0;
     } else {
       stalledStreak = prevStreak + 1;

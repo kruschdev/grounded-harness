@@ -88,7 +88,7 @@ export const GROUNDED_MCP_TOOLS = [
       'Create or reset a SQLite-tracked grounded session seeded with Turn-0 chunk IDs, file digests, scale profile, and schema token savings.',
     readOnlyHint: false,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
     inputSchema: {
       type: 'object',
@@ -151,7 +151,7 @@ export const GROUNDED_MCP_TOOLS = [
       'Commit or fail a pending intercepted tool call, memoizing read previews, preserving partial stdout on timeouts, tracking passed test cases (INV-GH-13), and updating staged diff verification counters.',
     readOnlyHint: false,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
     inputSchema: {
       type: 'object',

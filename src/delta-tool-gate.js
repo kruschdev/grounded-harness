@@ -761,7 +761,10 @@ export function createDeltaContextTracker({ initialChunkIds = [], initialFileDig
 
     if (nextDigests && typeof nextDigests === 'object') {
       for (const [relPath, digest] of Object.entries(nextDigests)) {
-        if (relPath && digest !== undefined && digest !== null) {
+        if (!relPath) continue;
+        if (digest === null) {
+          fileDigests.delete(String(relPath));
+        } else if (digest !== undefined) {
           fileDigests.set(String(relPath), String(digest));
         }
       }
@@ -780,9 +783,17 @@ export function createDeltaContextTracker({ initialChunkIds = [], initialFileDig
     let suppressedCount = 0;
 
     for (const chunk of safeChunks) {
-      const id = typeof chunk === 'string'
-        ? chunk
-        : String(chunk?.chunkId ?? chunk?.windowId ?? chunk?.entryId ?? chunk?.id ?? chunk?.contentHash ?? '');
+      let id = '';
+      if (typeof chunk === 'string') {
+        id = chunk;
+      } else if (chunk && typeof chunk === 'object') {
+        for (const cand of [chunk.chunkId, chunk.chunk_id, chunk.windowId, chunk.entryId, chunk.id, chunk.contentHash]) {
+          if (cand !== undefined && cand !== null && String(cand) !== '') {
+            id = String(cand);
+            break;
+          }
+        }
+      }
 
       if (id && seenChunkIds.has(id)) {
         suppressedCount += 1;
@@ -808,7 +819,10 @@ export function createDeltaContextTracker({ initialChunkIds = [], initialFileDig
   }
 
   function recordFileDigest(relPath, digest) {
-    if (relPath && digest !== undefined && digest !== null) {
+    if (!relPath) return;
+    if (digest === null) {
+      fileDigests.delete(String(relPath));
+    } else if (digest !== undefined) {
       fileDigests.set(String(relPath), String(digest));
     }
   }
