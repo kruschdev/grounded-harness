@@ -1010,7 +1010,7 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       return JSON.stringify(value);
     }
     if (Array.isArray(value)) {
-      return `[${value.map((item) => (
+      return `[${Array.from(value, (item) => (
         item === undefined || typeof item === 'function' || typeof item === 'symbol'
           ? 'null'
           : canonicalizeJson(item)

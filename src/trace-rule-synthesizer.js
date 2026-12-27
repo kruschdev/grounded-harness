@@ -814,10 +814,11 @@ export function extractShellCommandsFromTrajectory(trajData) {
         if (posObs && !consumedObsIndices.has(actionIdx) && getObsId(posObs) === null) {
           activeObs = posObs;
           consumedObsIndices.add(actionIdx);
-        } else if (actionIdx === 0 && commandEntries.length === 1 && fallbackSingleObs && !fallbackConsumed) {
-          activeObs = fallbackSingleObs;
-          fallbackConsumed = true;
         }
+      }
+      if (!activeObs && actionIdx === 0 && commandEntries.length === 1 && fallbackSingleObs && !fallbackConsumed) {
+        activeObs = fallbackSingleObs;
+        fallbackConsumed = true;
       }
       const obsContent = activeObs ? String(activeObs.content ?? '') : '';
       const returncode = parseObservationReturnCode(obsContent);

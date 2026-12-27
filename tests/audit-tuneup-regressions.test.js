@@ -613,6 +613,22 @@ describe('Lane 6 Audit Tune-Up Regressions (Astra + Carbon)', () => {
     assert.equal(mismatchedSteps[1].outputPreview, '');
     assert.equal(mismatchedSteps[1].returncode, null);
 
+    // Single command with tool_call_id and zero tool-role messages falls back to following user obs
+    const fallbackIdSteps = extractShellCommandsFromTrajectory({
+      messages: [
+        {
+          role: 'assistant',
+          extra: {
+            actions: [{ command: 'echo fallback_ok', tool_call_id: 'c-no-tool-msg' }]
+          }
+        },
+        { role: 'user', content: '<returncode>0</returncode><output>fallback_out</output>' }
+      ]
+    });
+    assert.equal(fallbackIdSteps.length, 1);
+    assert.equal(fallbackIdSteps[0].returncode, 0);
+    assert.equal(fallbackIdSteps[0].outputPreview, 'fallback_out');
+
     // Original action index preserved when filtering non-shell actions
     const steps = extractShellCommandsFromTrajectory({
       messages: [
@@ -704,6 +720,28 @@ describe('Lane 6 Audit Tune-Up Regressions (Astra + Carbon)', () => {
       });
       assert.equal(t5.trialsRun, 2);
       assert.equal(t5.verified, false);
+
+      // Sparse arrays canonicalize identically to JSON.stringify ([null])
+      const sparseSpec = { v: 4, sparse: Array(1) };
+      const tSparse1 = reg.recordTrialEvaluation({
+        configId: 'demo',
+        scaleTier: 'SMALL_MODEL',
+        selectedComponents: ['floor:static_policy'],
+        mergedSpec: sparseSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 2
+      });
+      assert.equal(tSparse1.trialsRun, 1);
+      const tSparse2 = reg.recordTrialEvaluation({
+        configId: 'demo',
+        scaleTier: 'SMALL_MODEL',
+        selectedComponents: ['floor:static_policy'],
+        mergedSpec: JSON.parse(JSON.stringify(sparseSpec)),
+        passedVerifyStop: true,
+        minTrialsToVerify: 2
+      });
+      assert.equal(tSparse2.trialsRun, 2);
+      assert.equal(tSparse2.verified, false);
 
       assert.throws(() => reg.recordTrialEvaluation({
         configId: {},
