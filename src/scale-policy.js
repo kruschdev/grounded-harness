@@ -18,15 +18,15 @@ const NATIVE_REASONING_PATTERNS = [
   /(?:^|[/:\-_])o[134](?:$|[/:\-_])/,
   /\bdeepseek[-_/]?(?:r1|reasoner)\b/,
   /(?:^|[/:\-_])qwq(?:$|[/:\-_])/,
-  /\bgemini[-_]?4[-_]?argon\b/
+  /\bgemini[-_]?4[-_]?(?:argon|carbon)\b/
 ];
 
 const FRONTIER_CLOUD_PATTERNS = [
-  /\bgemini[-_]?4[-_]?argon\b/,
+  /\bgemini[-_]?4[-_]?(?:argon|carbon)\b/,
   /\bgemini[-_]?3\.8[-_]?flash\b/,
   /\bgemini[-_]?2\.5[-_]?pro\b/,
   /\bgemini[-_]?3[-_]?pro\b/,
-  /\bgpt-5(?:\b|[.\-_])/,
+  /\bgpt-[56](?:\b|[.\-_])/,
   /(?:^|[/:\-_])o[134](?:$|[/:\-_])/,
   /\bclaude-(?:3[-.]7|4|(?:opus|sonnet)-4)(?:\b|[-_.])/,
   /\bdeepseek[-_/]?(?:r1|reasoner|v3)(?:\b|[.\-_])/,
@@ -1005,6 +1005,26 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     };
   }
 
+  function canonicalizeJson(value) {
+    if (value === null || typeof value !== 'object') {
+      return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => (
+        item === undefined || typeof item === 'function' || typeof item === 'symbol'
+          ? 'null'
+          : canonicalizeJson(item)
+      )).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => {
+        const v = value[k];
+        return v !== undefined && typeof v !== 'function' && typeof v !== 'symbol';
+      })
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`).join(',')}}`;
+  }
+
   function recordTrialEvaluation({
     configId,
     scaleTier,
@@ -1019,9 +1039,10 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     wallMs = 0,
     minTrialsToVerify = 1
   } = {}) {
-    const cleanId = String(configId ?? '').trim();
-    const cleanTier = String(scaleTier ?? '').trim();
-    const cleanTrait = String(taskTrait ?? 'coding_default').trim() || 'coding_default';
+    const cleanId = typeof configId === 'string' ? configId.trim() : '';
+    const cleanTier = typeof scaleTier === 'string' ? scaleTier.trim() : '';
+    const cleanTrait =
+      typeof taskTrait === 'string' ? (taskTrait.trim() || 'coding_default') : 'coding_default';
     if (!cleanId || !Object.hasOwn(SCALE_TIERS, cleanTier)) {
       throw new Error('Valid configId and scaleTier are required to record a trial evaluation.');
     }
@@ -1071,13 +1092,35 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
           `Config "${cleanId}" is already bound to (${prev.scale_tier}, ${prev.task_trait}); cannot rebind to (${cleanTier}, ${cleanTrait}).`
         );
       }
-      const nextRun = Number(prev?.trials_run || 0) + 1;
-      const nextPassed = Number(prev?.trials_passed || 0) + (trialPassed ? 1 : 0);
-      const nextAvgTokens = prev
-        ? (Number(prev.avg_prompt_tokens || 0) * Number(prev.trials_run || 0) + safeTokens) / nextRun
+      const specToStore =
+        mergedSpec && typeof mergedSpec === 'object' && !Array.isArray(mergedSpec) && Object.keys(mergedSpec).length > 0
+          ? mergedSpec
+          : validation.mergedSpec;
+      const canonicalNextComponents = canonicalizeJson(validation.selectedComponents);
+      const canonicalNextSpec = canonicalizeJson(specToStore);
+      let prevComponentsMatch = false;
+      let prevSpecMatch = false;
+      if (prev) {
+        try {
+          prevComponentsMatch = canonicalizeJson(JSON.parse(prev.components_json || '[]')) === canonicalNextComponents;
+        } catch {
+          prevComponentsMatch = false;
+        }
+        try {
+          prevSpecMatch = canonicalizeJson(JSON.parse(prev.merged_spec_json || '{}')) === canonicalNextSpec;
+        } catch {
+          prevSpecMatch = false;
+        }
+      }
+      const baselinePrev = prev && prevComponentsMatch && prevSpecMatch ? prev : null;
+
+      const nextRun = Number(baselinePrev?.trials_run || 0) + 1;
+      const nextPassed = Number(baselinePrev?.trials_passed || 0) + (trialPassed ? 1 : 0);
+      const nextAvgTokens = baselinePrev
+        ? (Number(baselinePrev.avg_prompt_tokens || 0) * Number(baselinePrev.trials_run || 0) + safeTokens) / nextRun
         : safeTokens;
-      const nextAvgWall = prev
-        ? (Number(prev.avg_wall_ms || 0) * Number(prev.trials_run || 0) + safeWall) / nextRun
+      const nextAvgWall = baselinePrev
+        ? (Number(baselinePrev.avg_wall_ms || 0) * Number(baselinePrev.trials_run || 0) + safeWall) / nextRun
         : safeWall;
       const nextVerified = trialPassed && nextPassed >= reqTrials && nextPassed === nextRun ? 1 : 0;
 
@@ -1089,11 +1132,6 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
           [now, cleanTier, cleanTrait, cleanId]
         );
       }
-
-      const specToStore =
-        mergedSpec && typeof mergedSpec === 'object' && Object.keys(mergedSpec).length > 0
-          ? mergedSpec
-          : validation.mergedSpec;
 
       db.run(
         `INSERT INTO harness_verified_configs (

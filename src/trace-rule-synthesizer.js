@@ -126,28 +126,182 @@ function readRegexQuantifier(src, pos) {
   return { nextPos: pos, min: 1, max: 1, isRepeat: false };
 }
 
-function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
+function classMatchesChar(cls, ch) {
+  const ranges = cls.ranges || [];
+  let matched = false;
+  const code = ch.charCodeAt(0);
+  for (const r of ranges) {
+    if (r.type === 'shorthand') {
+      if (r.code === 's' && /\s/.test(ch)) matched = true;
+      else if (r.code === 'S' && /\S/.test(ch)) matched = true;
+      else if (r.code === 'd' && /\d/.test(ch)) matched = true;
+      else if (r.code === 'D' && /\D/.test(ch)) matched = true;
+      else if (r.code === 'w' && /\w/.test(ch)) matched = true;
+      else if (r.code === 'W' && /\W/.test(ch)) matched = true;
+    } else if (r.type === 'range') {
+      if (code >= r.from && code <= r.to) matched = true;
+    } else if (r.type === 'char' && r.char === ch) {
+      matched = true;
+    }
+    if (matched) break;
+  }
+  return cls.negated ? !matched : matched;
+}
+
+function decodeHexOrUnicodeEscape(src, escapeStartIdx) {
+  const esc = src[escapeStartIdx];
+  if (esc === 'x') {
+    const m = src.slice(escapeStartIdx + 1, escapeStartIdx + 3).match(/^([0-9a-fA-F]{2})$/);
+    if (m) {
+      return { known: true, char: String.fromCharCode(Number.parseInt(m[1], 16)), nextPos: escapeStartIdx + 3 };
+    }
+    return { known: false, char: '', nextPos: escapeStartIdx + 1 };
+  }
+  if (esc === 'u') {
+    if (src[escapeStartIdx + 1] === '{') {
+      const closeIdx = src.indexOf('}', escapeStartIdx + 2);
+      if (closeIdx !== -1) {
+        const hex = src.slice(escapeStartIdx + 2, closeIdx);
+        if (/^[0-9a-fA-F]+$/.test(hex)) {
+          const cp = Number.parseInt(hex, 16);
+          if (cp >= 0 && cp <= 0xffff) {
+            return { known: true, char: String.fromCharCode(cp), nextPos: closeIdx + 1 };
+          }
+          if (cp <= 0x10ffff) {
+            return { known: false, char: '', nextPos: closeIdx + 1 };
+          }
+        }
+        return { known: false, char: '', nextPos: closeIdx + 1 };
+      }
+      return { known: false, char: '', nextPos: escapeStartIdx + 2 };
+    }
+    const m = src.slice(escapeStartIdx + 1, escapeStartIdx + 5).match(/^([0-9a-fA-F]{4})$/);
+    if (m) {
+      return { known: true, char: String.fromCharCode(Number.parseInt(m[1], 16)), nextPos: escapeStartIdx + 5 };
+    }
+    return { known: false, char: '', nextPos: escapeStartIdx + 1 };
+  }
+  return null;
+}
+
+function isRepeatAtomDisjointFromDelimiter(atom, delim) {
+  if (!atom || !delim) return false;
+  if (atom.kind === 'group' || atom.kind === 'backref' || atom.isDot || atom.isUnknownEscape || atom.hasUnknownEscape) {
+    return false;
+  }
+  if (atom.shorthand === 'D' || atom.shorthand === 'W') return false;
+
+  if (delim.isWsDelimiter) {
+    // Disjoint from whitespace only if atom cannot match any whitespace char
+    if (atom.kind === 'literal') return !/\s/.test(atom.char);
+    if (atom.kind === 'escape') {
+      if (atom.shorthand === 's') return false;
+      if (atom.shorthand === 'S' || atom.shorthand === 'd' || atom.shorthand === 'w') return true;
+      return !/\s/.test(atom.char || '');
+    }
+    if (atom.kind === 'charclass') {
+      return (
+        !classMatchesChar(atom, ' ')
+        && !classMatchesChar(atom, '\t')
+        && !classMatchesChar(atom, '\n')
+        && !classMatchesChar(atom, '\r')
+        && !classMatchesChar(atom, '\f')
+        && !classMatchesChar(atom, '\v')
+      );
+    }
+    return false;
+  }
+
+  if (delim.isPunctDelimiter && delim.char) {
+    const dc = delim.char;
+    if (atom.shorthand === 'S') return false;
+    if (atom.kind === 'literal') return atom.char !== dc;
+    if (atom.kind === 'escape') {
+      if (atom.shorthand === 'd' || atom.shorthand === 'w' || atom.shorthand === 's') {
+        if (atom.shorthand === 'd') return !/\d/.test(dc);
+        if (atom.shorthand === 'w') return !/\w/.test(dc);
+        if (atom.shorthand === 's') return !/\s/.test(dc);
+      }
+      return atom.char !== dc;
+    }
+    if (atom.kind === 'charclass') {
+      return !classMatchesChar(atom, dc);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreCase = false) {
   const branches = [[]];
   let i = startPos;
   let hasAnyRepeat = false;
+  let hasAlternation = false;
+  let hasBackref = false;
 
   while (i < src.length) {
     const ch = src[i];
     if (stopAtCloseParen && ch === ')') {
-      return { branches, nextPos: i + 1, hasAnyRepeat };
+      if (branches.length > 1) hasAlternation = true;
+      return { branches, nextPos: i + 1, hasAnyRepeat, hasAlternation, hasBackref };
     }
     if (ch === '|') {
+      hasAlternation = true;
       branches.push([]);
       i += 1;
       continue;
     }
     if (ch === '[') {
       i += 1;
-      if (src[i] === '^') i += 1;
-      if (src[i] === ']') i += 1;
-      while (i < src.length && src[i] !== ']') {
-        if (src[i] === '\\') i += 2;
-        else i += 1;
+      let negated = false;
+      if (src[i] === '^') {
+        negated = true;
+        i += 1;
+      }
+      const ranges = [];
+      let hasUnknownEscape = false;
+      let first = true;
+      const readClassAtom = () => {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          const esc = src[i + 1];
+          const hexEsc = decodeHexOrUnicodeEscape(src, i + 1);
+          if (hexEsc) {
+            i = hexEsc.nextPos;
+            if (!hexEsc.known) {
+              hasUnknownEscape = true;
+              return { type: 'unknown' };
+            }
+            return { type: 'char', char: hexEsc.char };
+          }
+          i += 2;
+          if (/[sSdDwW]/.test(esc)) return { type: 'shorthand', code: esc };
+          if (esc === 'n') return { type: 'char', char: '\n' };
+          if (esc === 'r') return { type: 'char', char: '\r' };
+          if (esc === 't') return { type: 'char', char: '\t' };
+          if (esc === 'f') return { type: 'char', char: '\f' };
+          if (esc === 'v') return { type: 'char', char: '\v' };
+          if (esc === '0') return { type: 'char', char: '\0' };
+          return { type: 'char', char: esc };
+        }
+        const c = src[i];
+        i += 1;
+        return { type: 'char', char: c };
+      };
+      while (i < src.length && (first || src[i] !== ']')) {
+        first = false;
+        const startAtom = readClassAtom();
+        if (src[i] === '-' && i + 1 < src.length && src[i + 1] !== ']' && startAtom.type === 'char') {
+          i += 1;
+          const endAtom = readClassAtom();
+          if (endAtom.type === 'char') {
+            ranges.push({ type: 'range', from: startAtom.char.charCodeAt(0), to: endAtom.char.charCodeAt(0) });
+          } else {
+            ranges.push(startAtom, { type: 'char', char: '-' }, endAtom);
+          }
+        } else {
+          ranges.push(startAtom);
+        }
       }
       if (i < src.length && src[i] === ']') i += 1;
       const q = readRegexQuantifier(src, i);
@@ -155,6 +309,9 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
       if (q.isRepeat) hasAnyRepeat = true;
       branches[branches.length - 1].push({
         kind: 'charclass',
+        negated,
+        ranges,
+        hasUnknownEscape,
         isWsDelimiter: false,
         isPunctDelimiter: false,
         consumes: true,
@@ -182,21 +339,49 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
           headerEnd = closeName !== -1 ? closeName + 1 : headerEnd + 2;
         }
       }
-      const inner = parseRegexSequence(src, headerEnd, true);
+      const inner = parseRegexSequence(src, headerEnd, true, ignoreCase);
       const q = readRegexQuantifier(src, inner.nextPos);
       i = q.nextPos;
+
+      if (inner.hasBackref) hasBackref = true;
+      const hasInnerAlt = inner.hasAlternation || inner.branches.length > 1;
+      const isDisjointFixedNonRepeatedAlt = (() => {
+        if (isLookaround || !hasInnerAlt || inner.hasAnyRepeat || q.max > 1) {
+          return false;
+        }
+        const firstChars = new Set();
+        for (const br of inner.branches) {
+          if (!br || br.length === 0) return false;
+          const allFixed = br.every(
+            (it) =>
+              (it.kind === 'literal' && !it.isDot && !it.hasRepeat && it.min === 1 && it.max === 1)
+              || (it.kind === 'escape' && !it.shorthand && it.char && !it.hasRepeat && it.min === 1 && it.max === 1)
+          );
+          if (!allFixed) return false;
+          const rawFc = br[0].char;
+          if (!rawFc) return false;
+          if (ignoreCase && /[^\x00-\x7f]/.test(rawFc)) return false;
+          const fc = ignoreCase ? rawFc.toLowerCase() : rawFc;
+          if (firstChars.has(fc)) return false;
+          firstChars.add(fc);
+        }
+        return true;
+      })();
+      if (!isLookaround && hasInnerAlt && !isDisjointFixedNonRepeatedAlt) {
+        hasAlternation = true;
+      }
 
       let groupDangerous = inner.branches.some((br) => br.some((it) => it.dangerous));
       const groupHasInnerRepeat = inner.hasAnyRepeat;
       if (!groupDangerous && q.isRepeat) {
-        if (inner.branches.length > 1) {
-          // Repeated alternation (`(?:foo|\w+)+`, `(a|ab)+`, `(a|a)+`) risks exponential ambiguity
+        if (hasInnerAlt) {
+          // Repeated alternation (including nested alternation) risks exponential ambiguity
           groupDangerous = true;
         } else if (groupHasInnerRepeat) {
           const items = inner.branches[0] || [];
           const consumingItems = items.filter((it) => it.consumes);
           const mandatoryItems = consumingItems.filter((it) => it.min >= 1);
-          const hasDelimiter = mandatoryItems.some(
+          const delimiters = mandatoryItems.filter(
             (it) => it.isWsDelimiter || (it.isPunctDelimiter && it.max === 1)
           );
           const hasNonWsMandatory = mandatoryItems.some((it) => !it.isWsDelimiter);
@@ -209,13 +394,19 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
           const hasNestedRepeatGroup = consumingItems.some(
             (it) => it.kind === 'group' && it.hasRepeat
           );
+          const allRepeatsDisjointFromDelimiter =
+            delimiters.length > 0
+            && nonWsRepeats.every((rep) =>
+              delimiters.some((delim) => isRepeatAtomDisjointFromDelimiter(rep, delim))
+            );
           if (
             mandatoryItems.length < 2
-            || !hasDelimiter
+            || delimiters.length === 0
             || !hasNonWsMandatory
             || boundaryWsOverlap
             || nonWsRepeats.length > 1
             || hasNestedRepeatGroup
+            || !allRepeatsDisjointFromDelimiter
           ) {
             groupDangerous = true;
           }
@@ -239,21 +430,76 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
         min: isLookaround ? 0 : q.min,
         max: isLookaround ? 0 : q.max,
         hasRepeat: !isLookaround && (q.isRepeat || groupHasInnerRepeat),
+        hasAlternation: inner.hasAlternation || inner.branches.length > 1,
         dangerous: groupDangerous
       });
       continue;
     }
     if (ch === '\\') {
       const nextCh = src[i + 1] || '';
+      if (/[1-9]/.test(nextCh) || (nextCh === 'k' && src[i + 2] === '<')) {
+        hasBackref = true;
+        i += nextCh === 'k' ? Math.max(2, (src.indexOf('>', i + 3) !== -1 ? src.indexOf('>', i + 3) + 1 - i : 2)) : 2;
+        const q = readRegexQuantifier(src, i);
+        i = q.nextPos;
+        if (q.isRepeat) hasAnyRepeat = true;
+        branches[branches.length - 1].push({
+          kind: 'backref',
+          isWsDelimiter: false,
+          isPunctDelimiter: false,
+          consumes: true,
+          min: q.min,
+          max: q.max,
+          hasRepeat: q.isRepeat,
+          dangerous: true
+        });
+        continue;
+      }
+      const hexEsc = decodeHexOrUnicodeEscape(src, i + 1);
+      if (hexEsc) {
+        i = hexEsc.nextPos;
+        const q = readRegexQuantifier(src, i);
+        i = q.nextPos;
+        if (q.isRepeat) hasAnyRepeat = true;
+        const resolvedChar = hexEsc.known ? hexEsc.char : '';
+        const isWs = hexEsc.known && /\s/.test(resolvedChar);
+        const isPunct = hexEsc.known && !isWs && !/[A-Za-z0-9_]/.test(resolvedChar);
+        branches[branches.length - 1].push({
+          kind: 'escape',
+          shorthand: null,
+          char: resolvedChar,
+          isUnknownEscape: !hexEsc.known,
+          isWsDelimiter: isWs,
+          isPunctDelimiter: isPunct,
+          consumes: true,
+          min: q.min,
+          max: q.max,
+          hasRepeat: q.isRepeat,
+          dangerous: false
+        });
+        continue;
+      }
       i += nextCh ? 2 : 1;
       const q = readRegexQuantifier(src, i);
       i = q.nextPos;
       if (q.isRepeat) hasAnyRepeat = true;
       const isAnchor = nextCh === 'b' || nextCh === 'B';
-      const isWs = nextCh === 's';
-      const isPunct = !isAnchor && !isWs && !/[dDwWsS]/.test(nextCh);
+      const isShorthand = /[dDwWsS]/.test(nextCh);
+      const resolvedChar =
+        nextCh === 'n' ? '\n'
+          : nextCh === 'r' ? '\r'
+            : nextCh === 't' ? '\t'
+              : nextCh === 'f' ? '\f'
+                : nextCh === 'v' ? '\v'
+                  : nextCh === '0' ? '\0'
+                    : nextCh;
+      const isWs = nextCh === 's' || (!isAnchor && !isShorthand && /\s/.test(resolvedChar));
+      const isPunct = !isAnchor && !isWs && !isShorthand;
       branches[branches.length - 1].push({
         kind: 'escape',
+        shorthand: isShorthand ? nextCh : null,
+        char: isShorthand ? '' : resolvedChar,
+        isUnknownEscape: false,
         isWsDelimiter: isWs,
         isPunctDelimiter: isPunct,
         consumes: !isAnchor,
@@ -270,9 +516,12 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
     if (q.isRepeat) hasAnyRepeat = true;
     const isAnchor = ch === '^' || ch === '$';
     const isWs = /\s/.test(ch);
-    const isPunct = !isAnchor && !isWs && ch !== '.' && !/[A-Za-z0-9_]/.test(ch);
+    const isDot = ch === '.';
+    const isPunct = !isAnchor && !isWs && !isDot && !/[A-Za-z0-9_]/.test(ch);
     branches[branches.length - 1].push({
       kind: 'literal',
+      char: ch,
+      isDot,
       isWsDelimiter: isWs,
       isPunctDelimiter: isPunct,
       consumes: !isAnchor,
@@ -283,12 +532,14 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
     });
   }
 
-  return { branches, nextPos: i, hasAnyRepeat };
+  if (branches.length > 1) hasAlternation = true;
+  return { branches, nextPos: i, hasAnyRepeat, hasAlternation, hasBackref };
 }
 
-function hasDangerousQuantifiedGroup(rawPattern) {
-  const parsed = parseRegexSequence(rawPattern, 0, false);
-  return parsed.branches.some((br) => br.some((it) => it.dangerous));
+function hasDangerousQuantifiedGroup(rawPattern, flags = '') {
+  const ignoreCase = String(flags || '').includes('i');
+  const parsed = parseRegexSequence(rawPattern, 0, false, ignoreCase);
+  return parsed.hasBackref || parsed.branches.some((br) => br.some((it) => it.dangerous));
 }
 
 const CANONICAL_CLEAN_COMMANDS = Object.freeze([
@@ -402,7 +653,7 @@ export function compileSafeRuleRegex(pattern, flags = 'i') {
   } catch (err) {
     return { ok: false, regex: null, error: `Invalid RegExp syntax: ${err.message}` };
   }
-  if (hasDangerousQuantifiedGroup(raw)) {
+  if (hasDangerousQuantifiedGroup(raw, safeFlags)) {
     return { ok: false, regex: null, error: 'Nested quantifier pattern rejected (ReDoS guard).' };
   }
   if (regex.test('')) {
@@ -513,26 +764,61 @@ export function extractShellCommandsFromTrajectory(trajData) {
     if (!msg || msg.role !== 'assistant') continue;
 
     const actions = Array.isArray(msg?.extra?.actions) ? msg.extra.actions : [];
-    const commands = actions
-      .map((a) => String(a?.command ?? '').trim())
-      .filter(Boolean);
-
-    if (commands.length === 0) {
-      const fenced = extractBashFenceCommand(msg.content || '');
-      if (fenced) commands.push(fenced);
+    const commandEntries = [];
+    for (let actionIdx = 0; actionIdx < actions.length; actionIdx += 1) {
+      const action = actions[actionIdx];
+      const cmd = String(action?.command ?? '').trim();
+      if (cmd) {
+        const toolCallId =
+          typeof action?.tool_call_id === 'string' && action.tool_call_id.trim()
+            ? action.tool_call_id.trim()
+            : typeof action?.id === 'string' && action.id.trim()
+              ? action.id.trim()
+              : null;
+        commandEntries.push({ command: cmd, actionIdx, toolCallId });
+      }
     }
-    if (commands.length === 0) continue;
+
+    if (commandEntries.length === 0) {
+      const fenced = extractBashFenceCommand(msg.content || '');
+      if (fenced) commandEntries.push({ command: fenced, actionIdx: 0, toolCallId: null });
+    }
+    if (commandEntries.length === 0) continue;
 
     const turnToolMessages = [];
     for (let j = i + 1; j < messages.length && messages[j]?.role === 'tool'; j += 1) {
       turnToolMessages.push(messages[j]);
     }
+    const consumedObsIndices = new Set();
+    let fallbackConsumed = false;
     const fallbackSingleObs =
       turnToolMessages.length === 0 && messages[i + 1]?.role === 'user' ? messages[i + 1] : null;
+    const getObsId = (m) =>
+      typeof m?.tool_call_id === 'string' && m.tool_call_id.trim()
+        ? m.tool_call_id.trim()
+        : null;
 
-    for (let cmdIdx = 0; cmdIdx < commands.length; cmdIdx += 1) {
-      const command = commands[cmdIdx];
-      const activeObs = turnToolMessages[cmdIdx] || (cmdIdx === 0 ? fallbackSingleObs : null);
+    for (let cmdIdx = 0; cmdIdx < commandEntries.length; cmdIdx += 1) {
+      const { command, actionIdx, toolCallId } = commandEntries[cmdIdx];
+      let activeObs = null;
+      if (toolCallId) {
+        const matchIdx = turnToolMessages.findIndex(
+          (m, idx) => !consumedObsIndices.has(idx) && getObsId(m) === toolCallId
+        );
+        if (matchIdx !== -1) {
+          activeObs = turnToolMessages[matchIdx];
+          consumedObsIndices.add(matchIdx);
+        }
+      } else {
+        const posObs = turnToolMessages[actionIdx];
+        if (posObs && !consumedObsIndices.has(actionIdx) && getObsId(posObs) === null) {
+          activeObs = posObs;
+          consumedObsIndices.add(actionIdx);
+        } else if (actionIdx === 0 && commandEntries.length === 1 && fallbackSingleObs && !fallbackConsumed) {
+          activeObs = fallbackSingleObs;
+          fallbackConsumed = true;
+        }
+      }
       const obsContent = activeObs ? String(activeObs.content ?? '') : '';
       const returncode = parseObservationReturnCode(obsContent);
       const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
@@ -1174,7 +1460,7 @@ function normalizeOllamaApiUrl(rawHost = '') {
  */
 export async function synthesizeRulesWithTeacher(miningData, options = {}) {
   const provider = String(options.provider || 'ollama').trim().toLowerCase();
-  const model = String(options.model || process.env.OLLAMA_MODEL || 'qwen3-coder-30b-moe:latest');
+  const model = String(options.model || process.env.OLLAMA_MODEL || 'qwen4-35b-a3b:arete-wave82');
   const apiUrl =
     provider === 'ollama'
       ? normalizeOllamaApiUrl(options.apiUrl)
@@ -1629,11 +1915,7 @@ export function renderTrajectoryCustomizationProbeHtml(
     .map(([mode]) => mode)
     .filter((mode) => !coveredModes.has(mode));
   const unexercisedAcceptedRuleIds = acceptedRules
-    .filter(
-      (r) =>
-        Number(r?.truePositiveHits || 0) === 0
-        && Number(r?.targetedFailureEpisodes || 0) === 0
-    )
+    .filter((r) => Number(r?.truePositiveHits || 0) === 0)
     .map((r) => String(r.id || 'UNKNOWN'));
   const summaryOnlyEpisodeBlindSpot =
     Number(mining.totalEpisodes || 0) > 0 && Number(mining.hydratedTrajFiles || 0) === 0 && samplesWithStepCommands.length === 0;
@@ -1714,13 +1996,13 @@ export function renderTrajectoryCustomizationProbeHtml(
           .map((rule) => {
             const tp = Number(rule.truePositiveHits || 0);
             const ep = Number(rule.targetedFailureEpisodes || 0);
-            const activeOnCorpus = tp > 0 || ep > 0;
+            const exercised = tp > 0;
             return `<tr>
               <td><code>${escapeProbeHtml(rule.id)}</code></td>
               <td><code>${escapeProbeHtml(rule.action)}</code></td>
               <td>${escapeProbeHtml(resolveRuleInterceptionPlacement(rule.action))}</td>
               <td><code>${escapeProbeHtml(rule.targetFailureMode || 'GENERAL')}</code></td>
-              <td><span class="badge ${activeOnCorpus ? 'badge-ok' : 'badge-neutral'}">tp=${tp} / ep=${ep}</span></td>
+              <td><span class="badge ${exercised ? 'badge-ok' : 'badge-neutral'}">tp=${tp}</span> <span class="badge badge-neutral">targeted=${ep}</span></td>
               <td class="mono-sm"><code>${escapeProbeHtml(rule.commandRegex)}</code><div class="muted">${escapeProbeHtml(rule.rationale || '')}</div></td>
             </tr>`;
           })
@@ -1844,9 +2126,15 @@ export function renderTrajectoryCustomizationProbeHtml(
     );
   }
   if (gapBullets.length === 0) {
-    gapBullets.push(
-      '<li>All observed failure modes in this slice are covered by active holdout-verified rules with step-level command evidence.</li>'
-    );
+    if (taxonomyEntries.length > 0 && samplesWithStepCommands.length > 0) {
+      gapBullets.push(
+        '<li>All observed failure modes in this slice are covered by active holdout-verified rules with step-level command evidence.</li>'
+      );
+    } else {
+      gapBullets.push(
+        '<li><strong>Insufficient Empirical Evidence:</strong> No failure taxonomy entries with step-level command evidence were present in this slice; supply failed trajectories to evaluate rule coverage.</li>'
+      );
+    }
   }
 
   const dimensionPanelsHtml = populated

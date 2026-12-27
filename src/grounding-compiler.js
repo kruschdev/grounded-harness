@@ -144,36 +144,54 @@ function countCsvRowsBounded(fullPath, fileSize, parsedSampleRows, sampleByteLen
         const chunk = Buffer.allocUnsafe(65536);
         let offset = 0;
         let inQuotes = false;
-        let quoteSafeNewlines = 0;
         let rawNewlines = 0;
-        let lastByte = 0x0a;
+        let recordCount = 0;
+        let keptRecords = 0;
+        let recordHasContent = false;
+        let prevByte = 0;
 
         while (offset < fileSize) {
             const bytesRead = fs.readSync(fd, chunk, 0, Math.min(chunk.length, fileSize - offset), offset);
             if (bytesRead <= 0) break;
             for (let i = 0; i < bytesRead; i += 1) {
                 const b = chunk[i];
-                if (b === 0x22) inQuotes = !inQuotes;
-                else if (b === 0x0a) {
+                if (b === 0x22) {
+                    inQuotes = !inQuotes;
+                    recordHasContent = true;
+                } else if (b === 0x0d) {
                     rawNewlines += 1;
-                    if (!inQuotes) quoteSafeNewlines += 1;
+                    if (!inQuotes) {
+                        if (recordCount === 0 || recordHasContent) keptRecords += 1;
+                        recordCount += 1;
+                        recordHasContent = false;
+                    } else {
+                        recordHasContent = true;
+                    }
+                } else if (b === 0x0a) {
+                    if (prevByte !== 0x0d) {
+                        rawNewlines += 1;
+                        if (!inQuotes) {
+                            if (recordCount === 0 || recordHasContent) keptRecords += 1;
+                            recordCount += 1;
+                            recordHasContent = false;
+                        } else {
+                            recordHasContent = true;
+                        }
+                    }
+                } else {
+                    recordHasContent = true;
                 }
+                prevByte = b;
             }
-            lastByte = chunk[bytesRead - 1];
             offset += bytesRead;
         }
 
-        const effectiveNewlines = inQuotes ? rawNewlines : quoteSafeNewlines;
-        let totalRecords = lastByte === 0x0a ? effectiveNewlines : effectiveNewlines + 1;
-        // Skip blank lines in header/body to match parseCsvSample parity
-        if (!inQuotes && totalRecords > 1 && sampleByteLength > 0) {
-            const sampleText = fs.readFileSync(fullPath, 'utf8').slice(0, sampleByteLength);
-            const rawLines = sampleText.split(/\r?\n/);
-            const blankCount = rawLines.slice(1, rawLines.length - (sampleText.endsWith('\n') ? 1 : 0)).filter((l) => l === '').length;
-            if (blankCount > 0 && fileSize <= sampleByteLength * 2) {
-                totalRecords = Math.max(1, totalRecords - blankCount);
-            }
+        if (!inQuotes && recordHasContent) {
+            keptRecords += 1;
         }
+        const totalRecords = inQuotes
+            ? ((prevByte === 0x0a || prevByte === 0x0d) ? rawNewlines : rawNewlines + 1)
+            : keptRecords;
         return { rowCount: Math.max(0, totalRecords - 1), estimated: false };
     } finally {
         if (fd !== null) {

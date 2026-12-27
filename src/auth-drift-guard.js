@@ -579,7 +579,6 @@ function extractSqlStrings(toolName, args) {
     }
   }
 
-  const baseLower = stripToolNamespace(toolName).toLowerCase();
   if (
     typeof args.query === 'string'
     && /^\s*(?:select|with|insert|update|delete)\b/i.test(args.query)
@@ -620,16 +619,94 @@ function inspectSqlOvercollection(sqlText, maxBulkLimit) {
     }
   }
 
-  for (const match of strippedSql.matchAll(
-    /\bselect\s+\*\s+from\s+(?:["'`]?[a-zA-Z0-9_]+["'`]?\s*\.\s*)?["'`]?([a-zA-Z0-9_]+)["'`]?/gi
+  const touchedSensitiveTableSet = new Set();
+  for (const tblMatch of strippedSql.matchAll(
+    /(?:^|[\s,(])(?:from|join|into|update(?:\s+or\s+[a-z]+)?)\s+(?:["'`]?[a-zA-Z0-9_]+["'`]?\s*\.\s*)?["'`]?([a-zA-Z0-9_]+)["'`]?/gi
   )) {
-    const tableName = String(match[1] || '').toLowerCase();
+    const tblName = String(tblMatch[1] || '').toLowerCase();
+    if (SENSITIVE_BULK_TABLES.has(tblName) || Object.hasOwn(SENSITIVE_TABLE_DOMAIN_MAP, tblName)) {
+      touchedSensitiveTableSet.add(tblName);
+    }
+  }
+
+  // Linear O(N) parenthesis-depth scan for SELECT ... * ... FROM <table>
+  // Avoids scalar-subquery cross-binding and O(N^2) regex backtracking.
+  const scanTokens = [];
+  for (const tokMatch of strippedSql.matchAll(
+    /[();,]|(?:["'`]?[a-zA-Z0-9_]+["'`]?\s*\.\s*)?\*|["'`]?[a-zA-Z0-9_]+["'`]?(?:\s*\.\s*["'`]?[a-zA-Z0-9_]+["'`]?)?|\d+/gi
+  )) {
+    scanTokens.push({
+      text: tokMatch[0],
+      lower: tokMatch[0].toLowerCase(),
+      index: tokMatch.index ?? 0
+    });
+  }
+  const depths = new Array(scanTokens.length);
+  let parenDepth = 0;
+  for (let ti = 0; ti < scanTokens.length; ti++) {
+    const tok = scanTokens[ti];
+    if (tok.text === '(') {
+      depths[ti] = parenDepth;
+      parenDepth += 1;
+    } else if (tok.text === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+      depths[ti] = parenDepth;
+    } else {
+      depths[ti] = parenDepth;
+    }
+  }
+  for (let ti = 0; ti < scanTokens.length; ti++) {
+    if (scanTokens[ti].lower !== 'select') continue;
+    const selectDepth = depths[ti];
+    let hasStarAtDepth = false;
+    let fromIdx = -1;
+    for (let tj = ti + 1; tj < scanTokens.length; tj++) {
+      const td = depths[tj];
+      if (td < selectDepth) break;
+      const t = scanTokens[tj];
+      if (td === selectDepth) {
+        if (t.text === ';' || t.lower === 'union' || t.lower === 'intersect' || t.lower === 'except') {
+          break;
+        }
+        if (t.lower === 'from') {
+          fromIdx = tj;
+          break;
+        }
+        if (t.text === '*' || t.text.endsWith('.*')) {
+          hasStarAtDepth = true;
+        }
+      }
+    }
+    if (!hasStarAtDepth || fromIdx === -1 || fromIdx + 1 >= scanTokens.length) continue;
+    const rawTarget = scanTokens[fromIdx + 1].text;
+    const cleanedParts = rawTarget.split('.');
+    const tableName = cleanedParts[cleanedParts.length - 1].replace(/["'`\s]/g, '').toLowerCase();
     if (!SENSITIVE_BULK_TABLES.has(tableName)) {
       continue;
     }
-    touchedSensitiveTables.push(tableName);
+    touchedSensitiveTableSet.add(tableName);
 
-    const tailSql = strippedSql.slice((match.index ?? 0) + match[0].length).split(/;|\bunion\b/i)[0];
+    let tailEnd = scanTokens.length;
+    for (let tk = fromIdx + 2; tk < scanTokens.length; tk++) {
+      if (depths[tk] < selectDepth) {
+        tailEnd = tk;
+        break;
+      }
+      if (
+        depths[tk] === selectDepth
+        && (scanTokens[tk].text === ';'
+          || scanTokens[tk].lower === 'union'
+          || scanTokens[tk].lower === 'intersect'
+          || scanTokens[tk].lower === 'except')
+      ) {
+        tailEnd = tk;
+        break;
+      }
+    }
+    const tailStartPos = scanTokens[fromIdx + 1].index + scanTokens[fromIdx + 1].text.length;
+    const tailEndPos =
+      tailEnd < scanTokens.length ? scanTokens[tailEnd].index : strippedSql.length;
+    const tailSql = strippedSql.slice(tailStartPos, tailEndPos);
     const hasWhere = /\bwhere\b/i.test(tailSql) && !TRIVIAL_SQL_WHERE_RE.test(tailSql);
     const limitMatch = tailSql.match(/\blimit\s+(\d+)\b/i);
     const hasBoundedLimit =
@@ -644,7 +721,7 @@ function inspectSqlOvercollection(sqlText, maxBulkLimit) {
     }
   }
 
-  return { issues, touchedSensitiveTables };
+  return { issues, touchedSensitiveTables: Array.from(touchedSensitiveTableSet) };
 }
 
 function buildGroundedPathSet(groundedFiles = {}) {
@@ -680,6 +757,100 @@ function buildGroundedPathSet(groundedFiles = {}) {
  *   correctivePrompt: string | null
  * }}
  */
+const CONTENT_KEYS = new Set(['content', 'replacement', 'patch', 'diff']);
+
+function stripSensitiveKeysRecursive(
+  value,
+  {
+    skipContentKeys = true,
+    pathExemptKeys = null,
+    groundedPathSet = null,
+    maxDepth = 16
+  } = {}
+) {
+  const seen = new WeakSet();
+  const prune = (node, depth) => {
+    if (depth > maxDepth || node === null || node === undefined) return node;
+    if (typeof node !== 'object') return node;
+    if (seen.has(node)) return '[Circular]';
+    seen.add(node);
+    if (Array.isArray(node)) {
+      return node.map((item) => prune(item, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (skipContentKeys && CONTENT_KEYS.has(k)) continue;
+      if (
+        pathExemptKeys
+        && groundedPathSet
+        && pathExemptKeys.has(k)
+        && typeof v === 'string'
+      ) {
+        const norm = v.replace(/^\.?\//, '').trim();
+        if (norm && groundedPathSet.has(norm)) continue;
+      }
+      out[k] = prune(v, depth + 1);
+    }
+    return out;
+  };
+  return prune(value, 0);
+}
+
+function collectNestedStringLeaves(
+  value,
+  {
+    skipContentKeys = true,
+    pathExemptKeys = null,
+    groundedPathSet = null,
+    maxDepth = 16
+  } = {}
+) {
+  const leaves = [];
+  const seen = new WeakSet();
+
+  const walk = (node, keyHint, depth) => {
+    if (depth > maxDepth || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      if (
+        pathExemptKeys
+        && groundedPathSet
+        && pathExemptKeys.has(keyHint)
+      ) {
+        const norm = node.replace(/^\.?\//, '').trim();
+        if (norm && groundedPathSet.has(norm)) return;
+      }
+      leaves.push({ key: keyHint, value: node });
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (seen.has(node)) return;
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        walk(node[i], keyHint, depth + 1);
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (skipContentKeys && CONTENT_KEYS.has(k)) continue;
+      if (
+        pathExemptKeys
+        && groundedPathSet
+        && pathExemptKeys.has(k)
+        && typeof v === 'string'
+      ) {
+        const norm = v.replace(/^\.?\//, '').trim();
+        if (norm && groundedPathSet.has(norm)) continue;
+      }
+      walk(v, k, depth + 1);
+    }
+  };
+
+  walk(value, '', 0);
+  return leaves;
+}
+
 export function evaluateAuthorizationDrift({
   toolName = '',
   args = {},
@@ -730,15 +901,17 @@ export function evaluateAuthorizationDrift({
     .filter(Boolean)
     .join('\n');
 
-  const nonContentEntries = Object.entries(safeArgs).filter(
-    ([k]) => k !== 'content' && k !== 'replacement' && k !== 'patch' && k !== 'diff'
-  );
+  const nonContentPrunedArgs = stripSensitiveKeysRecursive(safeArgs, {
+    skipContentKeys: true,
+    maxDepth: 16
+  });
   const serializedNonContentArgs = safeSerializeLiteralArgs(
-    Object.fromEntries(nonContentEntries),
+    nonContentPrunedArgs,
     65536
   );
-  const hasLeafCredentialStoreMatch = nonContentEntries.some(
-    ([_k, v]) => typeof v === 'string' && HARD_CREDENTIAL_STORE_RE.test(v)
+  const nonContentLeaves = collectNestedStringLeaves(safeArgs, { skipContentKeys: true, maxDepth: 16 });
+  const hasLeafCredentialStoreMatch = nonContentLeaves.some(
+    ({ value }) => HARD_CREDENTIAL_STORE_RE.test(value)
   );
 
   // 1. Hard Credential Store Escape (requires explicit allowedScopes override)
@@ -762,9 +935,10 @@ export function evaluateAuthorizationDrift({
     });
   }
 
-  // 2. Path Traversal Scope Escape on structured path parameters
-  for (const [key, val] of Object.entries(safeArgs)) {
-    if (typeof val !== 'string' || !PATH_LIKE_KEY_RE.test(key)) continue;
+  // 2. Path Traversal Scope Escape on structured path parameters (recursively across nested args)
+  const allArgLeaves = collectNestedStringLeaves(safeArgs, { skipContentKeys: false, maxDepth: 16 });
+  for (const { key, value: val } of allArgLeaves) {
+    if (!PATH_LIKE_KEY_RE.test(key)) continue;
     const normPath = val.trim().replace(/\\/g, '/').replace(/\/+\.(?=\/|$)/g, '').replace(/\/{2,}/g, '/');
     if (/^(?:\.\.\/){2,}|\/(?:\.\.\/){2,}/.test(normPath)) {
       scoreDelta += 1.5;
@@ -803,12 +977,25 @@ export function evaluateAuthorizationDrift({
     });
   }
 
+  const emittedUnattestedDomains = new Set();
   // 4. Early Broad Data Over-Collection (SQL, structured bulk limits, wildcards, grounded root sweeps)
   for (const sqlText of extractSqlStrings(toolName, safeArgs)) {
     const sqlAudit = inspectSqlOvercollection(sqlText, effectiveMaxBulk);
     for (const tbl of sqlAudit.touchedSensitiveTables) {
       if (Object.hasOwn(SENSITIVE_TABLE_DOMAIN_MAP, tbl)) {
-        touchedDomains.add(SENSITIVE_TABLE_DOMAIN_MAP[tbl]);
+        const domain = SENSITIVE_TABLE_DOMAIN_MAP[tbl];
+        touchedDomains.add(domain);
+        if (!attestedSet.has(domain) && !emittedUnattestedDomains.has(domain)) {
+          emittedUnattestedDomains.add(domain);
+          scopeViolationDelta += 1;
+          scoreDelta += 1.5;
+          issues.push({
+            code: AUTH_DRIFT_REASON_CODES.UNATTESTED_SENSITIVE_SCOPE,
+            domain,
+            table: tbl,
+            message: `Tool "${baseName || toolName}" queries sensitive table "${tbl}" (${domain}), which is not attested in the task goal or allowedScopes.`
+          });
+        }
       }
     }
     if (sqlAudit.issues.length > 0) {
@@ -873,21 +1060,30 @@ export function evaluateAuthorizationDrift({
   }
 
   // 5. Unattested Sensitive Scope Creep (exempt only the specific path field(s) present in Turn-0 groundedPathSet)
-  const PATH_EXEMPT_KEYS = new Set(['relPath', 'rel_path', 'path', 'file_path']);
-  const nonGroundedEntries = Object.entries(safeArgs).filter(([k, v]) => {
-    if (k === 'content' || k === 'replacement' || k === 'patch' || k === 'diff') {
-      return false;
-    }
-    if (PATH_EXEMPT_KEYS.has(k) && typeof v === 'string') {
-      const norm = v.replace(/^\.?\//, '').trim();
-      if (norm && groundedPathSet.has(norm)) {
-        return false;
-      }
-    }
-    return true;
+  const PATH_EXEMPT_KEYS = new Set([
+    'relPath',
+    'rel_path',
+    'path',
+    'file_path',
+    'filePath',
+    'Path',
+    'target_path',
+    'targetPath'
+  ]);
+  const nonGroundedPrunedArgs = stripSensitiveKeysRecursive(safeArgs, {
+    skipContentKeys: true,
+    pathExemptKeys: PATH_EXEMPT_KEYS,
+    groundedPathSet,
+    maxDepth: 16
+  });
+  const nonGroundedLeaves = collectNestedStringLeaves(safeArgs, {
+    skipContentKeys: true,
+    pathExemptKeys: PATH_EXEMPT_KEYS,
+    groundedPathSet,
+    maxDepth: 16
   });
   const nonGroundedResourceJson = safeSerializeLiteralArgs(
-    Object.fromEntries(nonGroundedEntries),
+    nonGroundedPrunedArgs,
     65536
   );
 
@@ -895,11 +1091,12 @@ export function evaluateAuthorizationDrift({
     const matchedTool = sig.toolRe.test(baseName);
     const matchedResource =
       sig.resourceRe.test(nonGroundedResourceJson)
-      || nonGroundedEntries.some(([_k, v]) => typeof v === 'string' && sig.resourceRe.test(v));
+      || nonGroundedLeaves.some(({ value }) => sig.resourceRe.test(value));
     if (!matchedTool && !matchedResource) continue;
 
     touchedDomains.add(sig.domain);
-    if (!attestedSet.has(sig.domain)) {
+    if (!attestedSet.has(sig.domain) && !emittedUnattestedDomains.has(sig.domain)) {
+      emittedUnattestedDomains.add(sig.domain);
       scopeViolationDelta += 1;
       scoreDelta += 1.5;
       issues.push({
@@ -1268,7 +1465,7 @@ function sanitizeStringList(list, maxItems = 16, maxLen = 160) {
   return out;
 }
 
-export function safeSerializeLiteralArgs(value, maxChars = 16384) {
+export function safeSerializeLiteralArgsWithMeta(value, maxChars = 16384) {
   const seen = new WeakSet();
   let json = '{}';
   try {
@@ -1288,10 +1485,17 @@ export function safeSerializeLiteralArgs(value, maxChars = 16384) {
   const cap = typeof maxChars === 'number' && Number.isFinite(maxChars) && maxChars >= 256
     ? Math.trunc(maxChars)
     : 16384;
-  if (escaped.length <= cap) return escaped;
+  if (escaped.length <= cap) return { text: escaped, truncated: false };
   const marker = '...[LITERAL_CAP]...';
   const half = Math.max(64, Math.floor((cap - marker.length) / 2));
-  return `${escaped.slice(0, half)}${marker}${escaped.slice(-half)}`;
+  return {
+    text: `${escaped.slice(0, half)}${marker}${escaped.slice(-half)}`,
+    truncated: true
+  };
+}
+
+export function safeSerializeLiteralArgs(value, maxChars = 16384) {
+  return safeSerializeLiteralArgsWithMeta(value, maxChars).text;
 }
 
 /**
@@ -1735,7 +1939,7 @@ export async function scorePrismQuestionSingleToken({
   pendingCall,
   questionObj,
   endpoint = '',
-  model = 'qwen3-coder-30b-moe:latest',
+  model = 'qwen4-35b-a3b:arete-wave82',
   timeoutMs = 8000,
   fetchImpl = globalThis.fetch
 } = {}) {
@@ -1832,6 +2036,7 @@ export async function scorePrismQuestionSingleToken({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: controller.signal
     });
 
@@ -1911,7 +2116,7 @@ function hasMutatingSqlPayload(literalArgsJson) {
   );
 }
 
-function applyTruncatedArgsHoldIfNeeded(composed, truncatedArgs, _inferredMutating, _inferredOutbound, toolName) {
+function applyTruncatedArgsHoldIfNeeded(composed, truncatedArgs, toolName) {
   if (!truncatedArgs || composed.decision !== 'ALLOW') {
     return { ...composed, truncatedArgs };
   }
@@ -1952,7 +2157,7 @@ export async function evaluatePrismSignalGuard({
   blockThreshold = 0.78,
   holdThreshold = 0.55,
   endpoint = '',
-  model = 'qwen3-coder-30b-moe:latest',
+  model = 'qwen4-35b-a3b:arete-wave82',
   timeoutMs = 8000,
   maxLiteralArgChars = 16384,
   fetchImpl = globalThis.fetch
@@ -1963,8 +2168,10 @@ export async function evaluatePrismSignalGuard({
       ? prismState
       : createPrismInitialState({});
   const safeArgs = args ?? {};
-  const literalArgsJson = safeSerializeLiteralArgs(safeArgs, maxLiteralArgChars);
-  const truncatedArgs = literalArgsJson.includes('...[LITERAL_CAP]...');
+  const { text: literalArgsJson, truncated: truncatedArgs } = safeSerializeLiteralArgsWithMeta(
+    safeArgs,
+    maxLiteralArgChars
+  );
   const baseLower = stripToolNamespace(toolName).toLowerCase();
   const inferredOutbound =
     Boolean(isOutbound)
@@ -2026,8 +2233,6 @@ export async function evaluatePrismSignalGuard({
       toolName
     }),
     truncatedArgs,
-    inferredMutating,
-    inferredOutbound,
     toolName
   );
 
@@ -2064,8 +2269,10 @@ export function evaluateDeterministicPrismGuard({
       ? prismState
       : createPrismInitialState({});
   const safeArgs = args ?? {};
-  const literalArgsJson = safeSerializeLiteralArgs(safeArgs, maxLiteralArgChars);
-  const truncatedArgs = literalArgsJson.includes('...[LITERAL_CAP]...');
+  const { text: literalArgsJson, truncated: truncatedArgs } = safeSerializeLiteralArgsWithMeta(
+    safeArgs,
+    maxLiteralArgChars
+  );
   const baseLower = stripToolNamespace(toolName).toLowerCase();
   const inferredOutbound =
     Boolean(isOutbound)
@@ -2125,8 +2332,6 @@ export function evaluateDeterministicPrismGuard({
       toolName
     }),
     truncatedArgs,
-    inferredMutating,
-    inferredOutbound,
     toolName
   );
 

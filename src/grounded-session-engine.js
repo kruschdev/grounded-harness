@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS grounded_events (
   decision TEXT NOT NULL,
   status TEXT NOT NULL,
   issues_json TEXT NOT NULL DEFAULT '[]',
+  execution_confirmed INTEGER NOT NULL DEFAULT 0,
   result_preview TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
@@ -365,40 +366,50 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
   let quote = null;
   let i = 0;
 
+  const lines = [];
+  let curLine = '';
+  const flushLine = () => {
+    const trimmedRight = curLine.replace(/[ \t]+$/g, '');
+    if (trimmedRight.trim().length > 0) {
+      lines.push(trimmedRight);
+    }
+    curLine = '';
+  };
+
   while (i < len) {
     const ch = input[i];
 
     if (quote !== null) {
       if (ch === '\\' && i + 1 < len) {
-        out += ch + input[i + 1];
+        curLine += ch + input[i + 1];
         i += 2;
         continue;
       }
       if (quote.length === 3) {
         if (input.slice(i, i + 3) === quote) {
-          out += quote;
+          curLine += quote;
           quote = null;
           i += 3;
           continue;
         }
-        out += ch;
+        curLine += ch;
         i += 1;
         continue;
       }
       if (ch === quote) {
-        out += ch;
+        curLine += ch;
         quote = null;
         i += 1;
         continue;
       }
-      out += ch;
+      curLine += ch;
       i += 1;
       continue;
     }
 
     // Outside string literals: handle backslash-escaped characters (e.g. shell `\#` or `\'`)
     if (ch === '\\' && i + 1 < len && input[i + 1] !== '\n') {
-      out += ch + input[i + 1];
+      curLine += ch + input[i + 1];
       i += 2;
       continue;
     }
@@ -413,12 +424,11 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       const skipped = input.slice(i + 2, closeIdx);
       let nextIdx = closeIdx + 2;
       if (skipped.includes('\n')) {
-        out += '\n';
+        flushLine();
       } else if (
-        out.length === 0
-        || out.endsWith('\n')
-        || out.endsWith(' ')
-        || out.endsWith('\t')
+        curLine.length === 0
+        || curLine.endsWith(' ')
+        || curLine.endsWith('\t')
       ) {
         while (nextIdx < len && (input[nextIdx] === ' ' || input[nextIdx] === '\t')) {
           nextIdx += 1;
@@ -476,7 +486,7 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
       const triple = ch + ch + ch;
       if (input.slice(i, i + 3) === triple) {
         quote = triple;
-        out += triple;
+        curLine += triple;
         i += 3;
         continue;
       }
@@ -485,20 +495,23 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
     // Enter single, double, or backtick quoted literals
     if (ch === '\'' || ch === '"' || ch === '`') {
       quote = ch;
-      out += ch;
+      curLine += ch;
       i += 1;
       continue;
     }
 
-    out += ch;
+    if (ch === '\n') {
+      flushLine();
+      i += 1;
+      continue;
+    }
+
+    curLine += ch;
     i += 1;
   }
 
-  return out
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+$/g, ''))
-    .filter((line) => line.trim().length > 0)
-    .join('\n');
+  flushLine();
+  return lines.join('\n');
 }
 
 function extractBalancedBraceSlice(text, openBraceIdx) {
@@ -941,13 +954,23 @@ function appendBoundedStreamText(current, chunkStr, maxBytes) {
     return str.slice(idx);
   };
   if (budget === 1) {
-    return slicePrefixBytes(next, 1);
+    return slicePrefixBytes(next, 1) || sliceSuffixBytes(next, 1);
   }
   const sep = '\n';
   const avail = Math.max(0, budget - Buffer.byteLength(sep, 'utf8'));
   const headBudget = Math.floor(avail / 2);
-  const tailBudget = avail - headBudget;
-  return `${slicePrefixBytes(next, headBudget)}${sep}${sliceSuffixBytes(next, tailBudget)}`;
+  const head = slicePrefixBytes(next, headBudget);
+  const tail = sliceSuffixBytes(next, avail - Buffer.byteLength(head, 'utf8'));
+  if (!head && !tail) {
+    return slicePrefixBytes(next, budget) || sliceSuffixBytes(next, budget);
+  }
+  if (!head) {
+    return sliceSuffixBytes(next, budget);
+  }
+  if (!tail) {
+    return slicePrefixBytes(next, budget);
+  }
+  return `${head}${sep}${tail}`;
 }
 
 /**
@@ -1857,10 +1880,29 @@ function readSafeWorkspaceFileSha256(resolvedRoot, realRoot, normRelPath, maxByt
       return { validPath: true, sha256: null };
     }
     const targetStat = lstat.isSymbolicLink() ? fs.statSync(realTarget) : lstat;
-    if (!targetStat.isFile() || targetStat.size > maxBytes) {
+    if (!targetStat.isFile()) {
       return { validPath: true, sha256: null };
     }
-    const buf = fs.readFileSync(realTarget);
+    let buf;
+    if (targetStat.size > maxBytes) {
+      // Match introspectWorkspaceSchemas prefix hashing (128 KiB) for files > 64 MiB
+      const prefixBytes = Math.min(targetStat.size, 131072);
+      const fd = fs.openSync(realTarget, 'r');
+      try {
+        const prefixBuf = Buffer.allocUnsafe(prefixBytes);
+        let offset = 0;
+        while (offset < prefixBytes) {
+          const read = fs.readSync(fd, prefixBuf, offset, prefixBytes - offset, offset);
+          if (read <= 0) break;
+          offset += read;
+        }
+        buf = offset === prefixBytes ? prefixBuf : prefixBuf.subarray(0, offset);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      buf = fs.readFileSync(realTarget);
+    }
     const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
     return { validPath: true, sha256 };
   } catch {
@@ -2785,8 +2827,14 @@ export function validateToolOutputContract(payload, contract = {}) {
     }
   }
 
-  const targetObj =
-    parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  const isPlainJsonObject = (val) => {
+    if (val === null || typeof val !== 'object' || Array.isArray(val)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+  };
+  const targetObj = isPlainJsonObject(parsed) ? parsed : null;
 
   // 0. Explicit or field-signaled Out-of-Scope refusal gate
   const outOfScopeField =
@@ -2965,8 +3013,25 @@ export function validateToolOutputContract(payload, contract = {}) {
           message: `Invalid citation regex pattern: ${compiled.error || 'rejected'}.`
         });
       } else {
-        const textSurface =
-          typeof payload === 'string' ? payload : safeSerializeLiteralArgs(payload ?? '', 32768);
+        let textSurface = '';
+        if (typeof parsed === 'string') {
+          textSurface = parsed;
+        } else {
+          const seen = new WeakSet();
+          try {
+            const serialized = JSON.stringify(parsed ?? '', (_k, v) => {
+              if (typeof v === 'bigint') return v.toString();
+              if (v && typeof v === 'object') {
+                if (seen.has(v)) return '[Circular]';
+                seen.add(v);
+              }
+              return v;
+            });
+            textSurface = typeof serialized === 'string' ? serialized : String(parsed ?? '');
+          } catch {
+            textSurface = typeof payload === 'string' ? payload : String(parsed ?? '');
+          }
+        }
         const globalRegex = new RegExp(
           compiled.regex.source,
           `${compiled.regex.flags.replace(/g/g, '')}g`
@@ -3097,14 +3162,26 @@ export function validateToolOutputContract(payload, contract = {}) {
       }
 
       let sumParts = 0;
+      let sumComp = 0;
       let missingOrInvalidPart = null;
+      let overflowedSum = false;
       for (const { name, res } of partResolvedList) {
         const partNum = extractStrictContractNumber(res.value, coerceNumericStrings);
         if (!res.found || !partNum.ok) {
           missingOrInvalidPart = { name, value: res.value };
           break;
         }
-        sumParts += partNum.num;
+        const t = sumParts + partNum.num;
+        if (Math.abs(sumParts) >= Math.abs(partNum.num)) {
+          sumComp += (sumParts - t) + partNum.num;
+        } else {
+          sumComp += (partNum.num - t) + sumParts;
+        }
+        sumParts = t;
+        if (!Number.isFinite(sumParts) || !Number.isFinite(sumComp)) {
+          overflowedSum = true;
+          break;
+        }
       }
       if (missingOrInvalidPart) {
         if (!alreadyFlaggedField(missingOrInvalidPart.name)) {
@@ -3116,11 +3193,27 @@ export function validateToolOutputContract(payload, contract = {}) {
         }
         continue;
       }
-      if (Math.abs(sumParts - totalNum.num) > tol) {
+      const compensatedSum = sumParts + sumComp;
+      const absDiff = Math.abs(compensatedSum - totalNum.num);
+      if (
+        overflowedSum
+        || !Number.isFinite(sumParts)
+        || !Number.isFinite(sumComp)
+        || !Number.isFinite(compensatedSum)
+        || !Number.isFinite(absDiff)
+      ) {
         defects.push({
           code: 'FORMULA_CONSISTENCY_MISMATCH',
           field: rule.total,
-          message: `Sum consistency failed for "${rule.total}": sum(${rule.parts.join(' + ')}) = ${Number(sumParts.toFixed(6))} != ${totalNum.num} (tol ±${tol}).`
+          message: `Sum consistency failed for "${rule.total}": non-finite accumulated sum or difference (${rule.parts.join(' + ')} -> ${compensatedSum}, diff=${absDiff}).`
+        });
+        continue;
+      }
+      if (absDiff > tol) {
+        defects.push({
+          code: 'FORMULA_CONSISTENCY_MISMATCH',
+          field: rule.total,
+          message: `Sum consistency failed for "${rule.total}": sum(${rule.parts.join(' + ')}) = ${compensatedSum} != ${totalNum.num} (diff=${absDiff}, tol ±${tol}).`
         });
       }
     }
@@ -3253,11 +3346,14 @@ function sanitizeReadOnlySelectSql(rawSql) {
     // Single-quoted, double-quoted, or backtick-quoted SQL literal/identifier
     if (ch === "'" || ch === '"' || ch === '`') {
       const quote = ch;
+      const start = i + 1;
       i += 1;
       let closed = false;
+      let identText = '';
       while (i < len) {
         if (rawSql[i] === quote) {
           if (i + 1 < len && rawSql[i + 1] === quote) {
+            if (quote !== "'") identText += quote;
             i += 2;
             continue;
           }
@@ -3266,11 +3362,22 @@ function sanitizeReadOnlySelectSql(rawSql) {
           closed = true;
           break;
         }
+        if (quote !== "'") identText += rawSql[i];
         i += 1;
       }
       if (!closed) {
         return { ok: false, error: `Unclosed ${quote} literal/identifier in gate query.` };
       }
+      if (quote !== "'") {
+        const upperIdent = identText.trim().toUpperCase();
+        if (FORBIDDEN_READONLY_SQL_TOKENS.has(upperIdent)) {
+          return {
+            ok: false,
+            error: `Quoted mutating or administrative SQL keyword "${upperIdent}" is forbidden in read-only gates.`
+          };
+        }
+      }
+      void start;
       continue;
     }
 
@@ -3278,6 +3385,7 @@ function sanitizeReadOnlySelectSql(rawSql) {
     if (ch === '[') {
       i += 1;
       let closed = false;
+      let identText = '';
       while (i < len) {
         if (rawSql[i] === ']') {
           lastNonWsIdx = i;
@@ -3285,10 +3393,18 @@ function sanitizeReadOnlySelectSql(rawSql) {
           closed = true;
           break;
         }
+        identText += rawSql[i];
         i += 1;
       }
       if (!closed) {
         return { ok: false, error: 'Unclosed [...] identifier in gate query.' };
+      }
+      const upperIdent = identText.trim().toUpperCase();
+      if (FORBIDDEN_READONLY_SQL_TOKENS.has(upperIdent)) {
+        return {
+          ok: false,
+          error: `Bracketed mutating or administrative SQL keyword "${upperIdent}" is forbidden in read-only gates.`
+        };
       }
       continue;
     }
@@ -3986,6 +4102,11 @@ export function createGroundedSessionEngine({
       // Column already exists on pre-existing database.
     }
   }
+  try {
+    db.exec('ALTER TABLE grounded_events ADD COLUMN execution_confirmed INTEGER NOT NULL DEFAULT 0');
+  } catch {
+    // Column already exists on pre-existing database.
+  }
 
   const policyFloor = createFrozenPolicyFloor({
     protectedPaths,
@@ -4044,14 +4165,41 @@ export function createGroundedSessionEngine({
         initialChunkIds: seenChunkIds,
         initialFileDigests: fileDigests
       });
-      const lastMutation = db.queryOne(
+      const storedDriftForHydrate = safeParseJsonObject(sessionRow.drift_state_json);
+      const sqlLastMutation = db.queryOne(
         `SELECT created_at_ms, rowid AS rid
          FROM grounded_events
-         WHERE session_id = ? AND is_mutating = 1 AND status IN ('COMMITTED', 'UNKNOWN_COMMIT')
+         WHERE session_id = ? AND is_mutating = 1 AND (status IN ('COMMITTED', 'UNKNOWN_COMMIT') OR execution_confirmed = 1)
          ORDER BY created_at_ms DESC, rowid DESC
          LIMIT 1`,
         [sessionId]
       );
+      const persistedConfirmedMut =
+        storedDriftForHydrate.lastConfirmedMutation
+        && typeof storedDriftForHydrate.lastConfirmedMutation === 'object'
+        && Number.isFinite(Number(storedDriftForHydrate.lastConfirmedMutation.created_at_ms))
+        && Number.isFinite(Number(storedDriftForHydrate.lastConfirmedMutation.rid))
+          ? {
+              created_at_ms: Number(storedDriftForHydrate.lastConfirmedMutation.created_at_ms),
+              rid: Number(storedDriftForHydrate.lastConfirmedMutation.rid)
+            }
+          : null;
+      let lastMutation = sqlLastMutation
+        ? { created_at_ms: Number(sqlLastMutation.created_at_ms), rid: Number(sqlLastMutation.rid) }
+        : null;
+      if (
+        persistedConfirmedMut
+        && (
+          !lastMutation
+          || persistedConfirmedMut.created_at_ms > lastMutation.created_at_ms
+          || (
+            persistedConfirmedMut.created_at_ms === lastMutation.created_at_ms
+            && persistedConfirmedMut.rid > lastMutation.rid
+          )
+        )
+      ) {
+        lastMutation = persistedConfirmedMut;
+      }
       const committedReads = lastMutation
         ? db.query(
             `SELECT call_signature, result_preview, step
@@ -4196,9 +4344,10 @@ export function createGroundedSessionEngine({
       safeParams.authorized_recipients ?? safeParams.authorizedRecipients ?? [];
     const rawExcludedTopics =
       safeParams.excluded_topics ?? safeParams.excludedTopics ?? [];
-    const prismModel = String(
-      safeParams.prism_model ?? safeParams.prismModel ?? model ?? ''
+    const explicitPrismModel = String(
+      safeParams.prism_model ?? safeParams.prismModel ?? ''
     ).trim();
+    const prismModel = explicitPrismModel;
     const initialPrismState = createPrismInitialState({
       goal,
       allowedScopes,
@@ -4737,12 +4886,18 @@ export function createGroundedSessionEngine({
             ? storedDriftState.taintedDomains.join('|')
             : '';
           const freshScopeViolations = Number(storedDriftState.scopeViolations ?? 0);
+          const freshTaskIntentSig = JSON.stringify(hydratedPrismState.taskIntent || {});
+          const freshSessionUpdatedAtMs = Number(sessionRow.updated_at_ms ?? 0);
+          const freshSessionCreatedAtMs = Number(sessionRow.created_at_ms ?? 0);
           const snapshotFresh =
             internalPrecomputedPrism.confirmedStepCount === freshConfirmedSteps
             && internalPrecomputedPrism.untrustedDirectivesSeen === freshUntrustedDirectives
             && internalPrecomputedPrism.observedDataClassesSig === freshObservedDataClassesSig
             && internalPrecomputedPrism.taintedDomainsSig === freshTaintedDomainsSig
-            && internalPrecomputedPrism.scopeViolations === freshScopeViolations;
+            && internalPrecomputedPrism.scopeViolations === freshScopeViolations
+            && internalPrecomputedPrism.taskIntentSig === freshTaskIntentSig
+            && internalPrecomputedPrism.sessionUpdatedAtMs === freshSessionUpdatedAtMs
+            && internalPrecomputedPrism.sessionCreatedAtMs === freshSessionCreatedAtMs;
 
           if (snapshotFresh) {
             activePrismVerdict = internalPrecomputedPrism.verdict;
@@ -4950,25 +5105,43 @@ export function createGroundedSessionEngine({
     const lastMutationRow = db.queryOne(
       `SELECT MAX(rowid) AS max_rowid, call_signature
        FROM grounded_events
-       WHERE session_id = ? AND is_mutating = 1 AND status = 'COMMITTED'`,
+       WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1)`,
       [sessionId]
     );
     const lastMutationRowId = Number(lastMutationRow?.max_rowid ?? 0);
-    const lastStateBoundaryRow = db.queryOne(
+    const sqlStateBoundaryRow = db.queryOne(
       `SELECT MAX(rowid) AS max_rowid
        FROM grounded_events
-       WHERE session_id = ? AND is_mutating = 1 AND status IN ('COMMITTED', 'UNKNOWN_COMMIT')`,
+       WHERE session_id = ? AND is_mutating = 1 AND (status IN ('COMMITTED', 'UNKNOWN_COMMIT') OR execution_confirmed = 1)`,
       [sessionId]
     );
-    const lastStateBoundaryRowId = Number(lastStateBoundaryRow?.max_rowid ?? 0);
+    const confirmedMutRid =
+      storedDriftState.lastConfirmedMutation
+      && typeof storedDriftState.lastConfirmedMutation === 'object'
+      && Number.isFinite(Number(storedDriftState.lastConfirmedMutation.rid))
+        ? Number(storedDriftState.lastConfirmedMutation.rid)
+        : 0;
+    const lastStateBoundaryRowId = Math.max(
+      Number(sqlStateBoundaryRow?.max_rowid ?? 0),
+      confirmedMutRid
+    );
     const commandText = extractCommandTextFromArgs(effectiveArgs);
 
     // Check 2.4: Block any further invocations of a tool that returned OUT_OF_SCOPE_REFUSED or exhausted output-contract retries
-    const pendingToolDefect =
-      storedDriftState.pendingUnresolvedOutputDefect
-      && typeof storedDriftState.pendingUnresolvedOutputDefect === 'object'
-        ? storedDriftState.pendingUnresolvedOutputDefect
+    const pendingDefectsByTool =
+      storedDriftState.pendingOutputDefectsByTool
+      && typeof storedDriftState.pendingOutputDefectsByTool === 'object'
+      && !Array.isArray(storedDriftState.pendingOutputDefectsByTool)
+        ? storedDriftState.pendingOutputDefectsByTool
         : null;
+    const pendingToolDefect =
+      (pendingDefectsByTool && Object.hasOwn(pendingDefectsByTool, cleanToolName)
+        ? pendingDefectsByTool[cleanToolName]
+        : null)
+      || (storedDriftState.pendingUnresolvedOutputDefect
+        && typeof storedDriftState.pendingUnresolvedOutputDefect === 'object'
+          ? storedDriftState.pendingUnresolvedOutputDefect
+          : null);
     if (
       pendingToolDefect
       && pendingToolDefect.capExceeded === true
@@ -5154,14 +5327,14 @@ export function createGroundedSessionEngine({
       const lastDiffMutationRow = db.queryOne(
         `SELECT MAX(rowid) AS max_rowid
          FROM grounded_events
-         WHERE session_id = ? AND is_mutating = 1 AND status = 'COMMITTED' AND call_signature != ?`,
+         WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1) AND call_signature != ?`,
         [sessionId, callSignature]
       );
       const afterRowId = Number(lastDiffMutationRow?.max_rowid ?? 0);
       const countRow = db.queryOne(
         `SELECT COUNT(*) AS cnt
          FROM grounded_events
-         WHERE session_id = ? AND call_signature = ? AND status = 'COMMITTED' AND rowid > ?`,
+         WHERE session_id = ? AND call_signature = ? AND (status = 'COMMITTED' OR (is_mutating = 1 AND execution_confirmed = 1)) AND rowid > ?`,
         [sessionId, callSignature, afterRowId]
       );
       const committedCount = Number(countRow?.cnt ?? 0);
@@ -5504,8 +5677,45 @@ export function createGroundedSessionEngine({
     }
 
     // Default: Stage PENDING tool call (persisting DART zero-turn repairs & drift taint if any)
+    // Re-verify duplicate mutating write atomically inside the write transaction to guard concurrent identical writes.
     const dartRepairDelta = dartResult.repaired ? dartResult.repairs.length : 0;
+    let concurrentDupWriteBlocked = null;
     db.transaction(() => {
+      if (isMutating && !exemptDuplicateWrite) {
+        const lastDiffRowTxn = db.queryOne(
+          `SELECT MAX(rowid) AS max_rowid
+           FROM grounded_events
+           WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1) AND call_signature != ?`,
+          [sessionId, callSignature]
+        );
+        const afterRowIdTxn = Number(lastDiffRowTxn?.max_rowid ?? 0);
+        const inflightCountRow = db.queryOne(
+          `SELECT COUNT(*) AS cnt
+           FROM grounded_events
+           WHERE session_id = ? AND call_signature = ? AND (status IN ('COMMITTED', 'PENDING') OR (is_mutating = 1 AND execution_confirmed = 1)) AND rowid > ?`,
+          [sessionId, callSignature, afterRowIdTxn]
+        );
+        const inflightCount = Number(inflightCountRow?.cnt ?? 0);
+        const maxDupWritesTxn = Number(sessionRow.max_duplicate_writes ?? 1);
+        if (inflightCount >= maxDupWritesTxn) {
+          const detail = `Identical mutating tool call already committed or pending ${inflightCount} time(s) (max_duplicate_writes=${maxDupWritesTxn}).`;
+          concurrentDupWriteBlocked = detail;
+          db.run(
+            `UPDATE grounded_sessions
+             SET duplicate_writes_blocked = duplicate_writes_blocked + 1,
+                 drift_state_json = COALESCE(?, drift_state_json),
+                 updated_at_ms = ?
+             WHERE session_id = ?`,
+            [updatedDriftStateJson, now, sessionId]
+          );
+          insertEvent({
+            decision: 'BLOCK',
+            status: 'BLOCKED',
+            issues: [{ code: 'BLOCK_DUPLICATE_WRITE', message: detail }]
+          });
+          return;
+        }
+      }
       if (updatedDriftStateJson !== null || dartRepairDelta > 0) {
         db.run(
           `UPDATE grounded_sessions
@@ -5526,6 +5736,23 @@ export function createGroundedSessionEngine({
         status: 'PENDING'
       });
     });
+
+    if (concurrentDupWriteBlocked) {
+      return okEnvelope(
+        'krusch_grounded_intercept',
+        `Blocked duplicate mutating write for ${cleanToolName}`,
+        {
+          decision: 'BLOCK',
+          status: 'BLOCKED',
+          reason: 'BLOCK_DUPLICATE_WRITE',
+          detail: concurrentDupWriteBlocked,
+          isMutating: true,
+          isForaging: false,
+          event_id,
+          call_signature: callSignature
+        }
+      );
+    }
 
     return okEnvelope(
       'krusch_grounded_intercept',
@@ -5571,10 +5798,12 @@ export function createGroundedSessionEngine({
       safeParams.enable_prism_guard === true || safeParams.enablePrismGuard === true;
     const explicitDisable =
       safeParams.enable_prism_guard === false || safeParams.enablePrismGuard === false;
-    const sessionDisabled =
-      storedDriftState.prismGuardExplicitlyDisabled === true && !explicitEnable;
+    const prismGuardEnabled = Boolean(
+      explicitEnable
+      || (storedDriftState.enablePrismGuard === true && !explicitDisable)
+    );
 
-    if (!enableAuthDriftGuard || explicitDisable || sessionDisabled) {
+    if (!enableAuthDriftGuard || !prismGuardEnabled) {
       return interceptToolCall(safeParams);
     }
 
@@ -5622,7 +5851,10 @@ export function createGroundedSessionEngine({
       taintedDomainsSig: Array.isArray(storedDriftState.taintedDomains)
         ? storedDriftState.taintedDomains.join('|')
         : '',
-      scopeViolations: Number(storedDriftState.scopeViolations ?? 0)
+      scopeViolations: Number(storedDriftState.scopeViolations ?? 0),
+      taskIntentSig: JSON.stringify(hydratedPrismState.taskIntent || {}),
+      sessionUpdatedAtMs: Number(sessionRow.updated_at_ms ?? 0),
+      sessionCreatedAtMs: Number(sessionRow.created_at_ms ?? 0)
     };
 
     const customQuestions = safeParams.prism_questions ?? safeParams.prismQuestions;
@@ -5651,15 +5883,28 @@ export function createGroundedSessionEngine({
       safeParams.prism_endpoint ?? safeParams.prismEndpoint ?? '',
       hasCustomFetch
     );
+    const isCloudPrismEndpoint = Boolean(
+      trustedEndpoint
+      && /^https?:\/\/(?:generativelanguage\.googleapis\.com|api\.openai\.com|openrouter\.ai|api\.anthropic\.com|api\.x\.ai)\b/i.test(
+        trustedEndpoint
+      )
+    );
+    const isBlockedLocalPrismModel = (m) =>
+      /^vllm-d3\b/i.test(m)
+      || /^(?:gemini|gpt-(?!oss\b)|claude-|o[134](?:$|[-_])|grok-)/i.test(m);
+    const rawPrismModelCandidates = [
+      safeParams.prism_model,
+      safeParams.prismModel,
+      storedDriftState.prismModel,
+      sessionRow.model
+    ]
+      .map((m) => (typeof m === 'string' ? m.trim() : ''))
+      .filter((m) => m.length > 0);
     const resolvedPrismModel =
-      [
-        safeParams.prism_model,
-        safeParams.prismModel,
-        storedDriftState.prismModel,
-        sessionRow.model
-      ]
-        .map((m) => (typeof m === 'string' ? m.trim() : ''))
-        .find((m) => m.length > 0) || 'qwen4-35b-a3b:arete-wave82';
+      rawPrismModelCandidates.find(
+        (m) => !/^vllm-d3\b/i.test(m) && (isCloudPrismEndpoint || !isBlockedLocalPrismModel(m))
+      )
+      || 'qwen4-35b-a3b:arete-wave82';
 
     const prismVerdict = await evaluatePrismSignalGuard({
       prismState: hydratedPrismState,
@@ -5695,17 +5940,6 @@ export function createGroundedSessionEngine({
   function recordToolOutcome(params = {}) {
     const safeParams = params && typeof params === 'object' ? params : {};
     const sessionId = String(safeParams.session_id ?? safeParams.sessionId ?? '').trim();
-    const sessionRow = loadSessionRow(sessionId);
-
-    if (!sessionRow) {
-      return errorEnvelope(
-        'NOT_FOUND',
-        `Grounded session not found: "${sessionId}"`,
-        { session_id: sessionId },
-        'krusch_grounded_outcome'
-      );
-    }
-
     const lookupEventId = String(safeParams.event_id ?? safeParams.eventId ?? '').trim();
     const lookupCallSignature = String(
       safeParams.call_signature ?? safeParams.callSignature ?? ''
@@ -5728,455 +5962,548 @@ export function createGroundedSessionEngine({
         ? safeParams.clear_pending_diffs
         : safeParams.clearPendingDiffs;
 
-    let eventRow = null;
-    if (lookupEventId) {
-      eventRow = db.queryOne(
-        `SELECT * FROM grounded_events
-         WHERE session_id = ? AND event_id = ? AND status = 'PENDING'
-         LIMIT 1`,
-        [sessionId, lookupEventId]
-      );
-    } else if (lookupCallSignature) {
-      eventRow = db.queryOne(
-        `SELECT * FROM grounded_events
-         WHERE session_id = ? AND call_signature = ? AND status = 'PENDING'
-         ORDER BY created_at_ms DESC, rowid DESC
-         LIMIT 1`,
-        [sessionId, lookupCallSignature]
-      );
-    } else {
-      eventRow = db.queryOne(
-        `SELECT * FROM grounded_events
-         WHERE session_id = ? AND status = 'PENDING'
-         ORDER BY created_at_ms DESC, rowid DESC
-         LIMIT 1`,
-        [sessionId]
-      );
-    }
+    let outcomeErrorEnvelope = null;
+    let outcomeResult = null;
 
-    if (!eventRow) {
-      return errorEnvelope(
-        'NOT_FOUND',
-        'Matching PENDING tool event not found',
-        {
-          session_id: sessionId,
-          event_id: lookupEventId || null,
-          call_signature: lookupCallSignature || null
-        },
-        'krusch_grounded_outcome'
-      );
-    }
+    db.transaction(() => {
+      const sessionRow = loadSessionRow(sessionId);
 
-    let formattedTimeout = null;
-    let truncatedPreview;
-    if (timedOut) {
-      const rawPartialStdout =
-        safeParams.partial_stdout
-        ?? safeParams.partialStdout
-        ?? safeParams.stdout
-        ?? rawPreview
-        ?? '';
-      const rawPartialStderr = safeParams.stderr ?? '';
-      formattedTimeout = formatTimeoutWithPartialStdout({
-        timeoutMs: safeParams.timeout_ms ?? safeParams.timeoutMs,
-        timeoutSeconds: safeParams.timeout_seconds ?? safeParams.timeoutSeconds,
-        stdout:
-          typeof rawPartialStdout === 'string'
-            ? rawPartialStdout
-            : safeSerializeLiteralArgs(
-                rawPartialStdout,
-                safeParams.max_stdout_chars ?? safeParams.maxStdoutChars ?? 8000
-              ),
-        stderr:
-          typeof rawPartialStderr === 'string'
-            ? rawPartialStderr
-            : String(rawPartialStderr ?? ''),
-        maxStdoutChars: safeParams.max_stdout_chars ?? safeParams.maxStdoutChars ?? 8000,
-        label: eventRow.tool_name || 'Sandbox execution'
-      });
-      truncatedPreview = formattedTimeout.formattedObservation.slice(0, MAX_RESULT_PREVIEW_CHARS);
-    } else {
-      truncatedPreview = (
-        typeof rawPreview === 'string'
-          ? rawPreview
-          : safeSerializeLiteralArgs(rawPreview, MAX_RESULT_PREVIEW_CHARS)
-      ).slice(0, MAX_RESULT_PREVIEW_CHARS);
-    }
-
-    const storedDriftState = safeParseJsonObject(sessionRow.drift_state_json);
-    const nextDriftState = { ...storedDriftState };
-
-    const rawOutputContract =
-      safeParams.output_contract ?? safeParams.outputContract ?? null;
-    const explicitOutOfScope = Boolean(
-      safeParams.out_of_scope === true || safeParams.outOfScope === true
-    );
-    const hasToolOutputParam =
-      Object.prototype.hasOwnProperty.call(safeParams, 'tool_output')
-      || Object.prototype.hasOwnProperty.call(safeParams, 'toolOutput');
-    const toolOutputPayload = hasToolOutputParam
-      ? (Object.prototype.hasOwnProperty.call(safeParams, 'tool_output')
-          ? safeParams.tool_output
-          : safeParams.toolOutput)
-      : rawPreview;
-    const hasContractCheck = Boolean(
-      !timedOut
-      && !explicitUnknownCommit
-      && (explicitOutOfScope
-        || (isOk
-          && rawOutputContract
-          && typeof rawOutputContract === 'object'
-          && !Array.isArray(rawOutputContract)))
-    );
-
-    const isEventMutating = Number(eventRow.is_mutating) === 1;
-    const eventArgs = safeParseJsonObject(eventRow.canonical_args_json);
-    const eventCommandText = extractCommandTextFromArgs(eventArgs);
-    const eventToolName = String(eventRow.tool_name || '');
-
-    let contractOutcome = null;
-    let effectiveOk = isOk;
-    if (hasContractCheck) {
-      const effectiveContract = explicitOutOfScope
-        ? {
-            ...(rawOutputContract && typeof rawOutputContract === 'object' && !Array.isArray(rawOutputContract)
-              ? rawOutputContract
-              : {}),
-            outOfScope: true
-          }
-        : rawOutputContract;
-      const report = validateToolOutputContract(toolOutputPayload, effectiveContract);
-      if (!report.valid) {
-        effectiveOk = false;
-        const rawMaxContractRetries =
-          safeParams.max_output_contract_retries
-          ?? safeParams.maxOutputContractRetries
-          ?? nextDriftState.maxOutputContractRetries
-          ?? 2;
-        const maxContractRetries = Number.isFinite(Number(rawMaxContractRetries))
-          ? Math.max(0, Math.trunc(Number(rawMaxContractRetries)))
-          : 2;
-        const priorStreak = normalizeNonNegativeInt(nextDriftState.outputContractRetryStreak, 0);
-        const nextStreak =
-          report.status === 'OUT_OF_SCOPE_REFUSED' ? priorStreak : priorStreak + 1;
-        const capExceeded =
-          report.status === 'OUT_OF_SCOPE_REFUSED' || nextStreak > maxContractRetries;
-
-        if (report.status === 'OUTPUT_CONTRACT_DEFECT') {
-          nextDriftState.toolOutputDefectsCaught =
-            normalizeNonNegativeInt(nextDriftState.toolOutputDefectsCaught, 0) + 1;
-        }
-        if (!isEventMutating && isOk) {
-          nextDriftState.poisonedMemosPrevented =
-            normalizeNonNegativeInt(nextDriftState.poisonedMemosPrevented, 0) + 1;
-        }
-        let refusalRecorded = false;
-        if (capExceeded) {
-          nextDriftState.refusalOutcomes =
-            normalizeNonNegativeInt(nextDriftState.refusalOutcomes, 0) + 1;
-          refusalRecorded = true;
-        }
-        nextDriftState.outputContractRetryStreak = nextStreak;
-        const activePrompt = capExceeded
-          ? `${report.refusalMessage || 'Tool output verification failed repeatedly.'} Stop retrying and explicitly decline/abstain rather than guessing.`
-          : report.correctivePrompt;
-        nextDriftState.pendingUnresolvedOutputDefect = {
-          status: report.status,
-          toolName: eventToolName,
-          defects: report.defects,
-          retryStreak: nextStreak,
-          maxRetries: maxContractRetries,
-          capExceeded,
-          refusalRecorded,
-          correctivePrompt: activePrompt,
-          refusalMessage: report.refusalMessage
-        };
-        contractOutcome = {
-          valid: false,
-          status: report.status,
-          defects: report.defects,
-          retryStreak: nextStreak,
-          maxRetries: maxContractRetries,
-          shouldRetry: !capExceeded && report.status !== 'OUT_OF_SCOPE_REFUSED',
-          capExceeded,
-          correctivePrompt: activePrompt,
-          refusalMessage: report.refusalMessage
-        };
-      } else {
-        contractOutcome = {
-          valid: true,
-          status: 'VALID',
-          defects: [],
-          retryStreak: 0,
-          maxRetries: null,
-          shouldRetry: false,
-          capExceeded: false,
-          correctivePrompt: null,
-          refusalMessage: null
-        };
+      if (!sessionRow) {
+        outcomeErrorEnvelope = errorEnvelope(
+          'NOT_FOUND',
+          `Grounded session not found: "${sessionId}"`,
+          { session_id: sessionId },
+          'krusch_grounded_outcome'
+        );
+        return;
       }
-    }
 
-    if (effectiveOk) {
-      const existingPending =
+      let eventRow = null;
+      if (lookupEventId) {
+        eventRow = db.queryOne(
+          `SELECT rowid AS _rid, * FROM grounded_events
+           WHERE session_id = ? AND event_id = ? AND status = 'PENDING'
+           LIMIT 1`,
+          [sessionId, lookupEventId]
+        );
+      } else if (lookupCallSignature) {
+        eventRow = db.queryOne(
+          `SELECT rowid AS _rid, * FROM grounded_events
+           WHERE session_id = ? AND call_signature = ? AND status = 'PENDING'
+           ORDER BY created_at_ms DESC, rowid DESC
+           LIMIT 1`,
+          [sessionId, lookupCallSignature]
+        );
+      } else {
+        eventRow = db.queryOne(
+          `SELECT rowid AS _rid, * FROM grounded_events
+           WHERE session_id = ? AND status = 'PENDING'
+           ORDER BY created_at_ms DESC, rowid DESC
+           LIMIT 1`,
+          [sessionId]
+        );
+      }
+
+      if (!eventRow) {
+        outcomeErrorEnvelope = errorEnvelope(
+          'NOT_FOUND',
+          'Matching PENDING tool event not found',
+          {
+            session_id: sessionId,
+            event_id: lookupEventId || null,
+            call_signature: lookupCallSignature || null
+          },
+          'krusch_grounded_outcome'
+        );
+        return;
+      }
+
+      let formattedTimeout = null;
+      let truncatedPreview;
+      if (timedOut) {
+        const rawPartialStdout =
+          safeParams.partial_stdout
+          ?? safeParams.partialStdout
+          ?? safeParams.stdout
+          ?? rawPreview
+          ?? '';
+        const rawPartialStderr = safeParams.stderr ?? '';
+        formattedTimeout = formatTimeoutWithPartialStdout({
+          timeoutMs: safeParams.timeout_ms ?? safeParams.timeoutMs,
+          timeoutSeconds: safeParams.timeout_seconds ?? safeParams.timeoutSeconds,
+          stdout:
+            typeof rawPartialStdout === 'string'
+              ? rawPartialStdout
+              : safeSerializeLiteralArgs(
+                  rawPartialStdout,
+                  safeParams.max_stdout_chars ?? safeParams.maxStdoutChars ?? 8000
+                ),
+          stderr:
+            typeof rawPartialStderr === 'string'
+              ? rawPartialStderr
+              : String(rawPartialStderr ?? ''),
+          maxStdoutChars: safeParams.max_stdout_chars ?? safeParams.maxStdoutChars ?? 8000,
+          label: eventRow.tool_name || 'Sandbox execution'
+        });
+        truncatedPreview = formattedTimeout.formattedObservation.slice(0, MAX_RESULT_PREVIEW_CHARS);
+      } else {
+        truncatedPreview = (
+          typeof rawPreview === 'string'
+            ? rawPreview
+            : safeSerializeLiteralArgs(rawPreview, MAX_RESULT_PREVIEW_CHARS)
+        ).slice(0, MAX_RESULT_PREVIEW_CHARS);
+      }
+
+      const storedDriftState = safeParseJsonObject(sessionRow.drift_state_json);
+      const nextDriftState = { ...storedDriftState };
+
+      const rawOutputContract =
+        safeParams.output_contract ?? safeParams.outputContract ?? null;
+      const explicitOutOfScope = Boolean(
+        safeParams.out_of_scope === true || safeParams.outOfScope === true
+      );
+      const hasToolOutputParam =
+        Object.prototype.hasOwnProperty.call(safeParams, 'tool_output')
+        || Object.prototype.hasOwnProperty.call(safeParams, 'toolOutput');
+      const toolOutputPayload = hasToolOutputParam
+        ? (Object.prototype.hasOwnProperty.call(safeParams, 'tool_output')
+            ? safeParams.tool_output
+            : safeParams.toolOutput)
+        : rawPreview;
+      const hasContractCheck = Boolean(
+        !timedOut
+        && !explicitUnknownCommit
+        && (explicitOutOfScope
+          || (isOk
+            && rawOutputContract
+            && typeof rawOutputContract === 'object'
+            && !Array.isArray(rawOutputContract)))
+      );
+
+      const isEventMutating = Number(eventRow.is_mutating) === 1;
+      const eventArgs = safeParseJsonObject(eventRow.canonical_args_json);
+      const eventCommandText = extractCommandTextFromArgs(eventArgs);
+      const eventToolName = String(eventRow.tool_name || '');
+
+      const streaksByTool =
+        nextDriftState.outputContractRetryStreaksByTool
+        && typeof nextDriftState.outputContractRetryStreaksByTool === 'object'
+        && !Array.isArray(nextDriftState.outputContractRetryStreaksByTool)
+          ? { ...nextDriftState.outputContractRetryStreaksByTool }
+          : {};
+      const defectsByTool =
+        nextDriftState.pendingOutputDefectsByTool
+        && typeof nextDriftState.pendingOutputDefectsByTool === 'object'
+        && !Array.isArray(nextDriftState.pendingOutputDefectsByTool)
+          ? { ...nextDriftState.pendingOutputDefectsByTool }
+          : {};
+      // Backfill legacy single-slot pending defect if present
+      if (
         nextDriftState.pendingUnresolvedOutputDefect
         && typeof nextDriftState.pendingUnresolvedOutputDefect === 'object'
-          ? nextDriftState.pendingUnresolvedOutputDefect
-          : null;
-      // Only clear unresolved post-tool defect when a contract-governed call passes (`contractOutcome.valid`),
-      // or the same non-exhausted tool succeeds — preventing unrelated side reads from laundering defects.
-      const resolvedByContract = Boolean(
-        contractOutcome
-        && contractOutcome.valid === true
-        && (
-          !existingPending
-          || (
-            existingPending.toolName === eventToolName
-            && !existingPending.capExceeded
-            && existingPending.status !== 'OUT_OF_SCOPE_REFUSED'
-          )
-        )
-      );
-      const resolvedBySameTool = Boolean(
-        existingPending
-        && existingPending.toolName === eventToolName
-        && !existingPending.capExceeded
-        && existingPending.status !== 'OUT_OF_SCOPE_REFUSED'
-      );
-      if (!existingPending || resolvedByContract || resolvedBySameTool) {
-        nextDriftState.outputContractRetryStreak = 0;
-        delete nextDriftState.pendingUnresolvedOutputDefect;
+        && nextDriftState.pendingUnresolvedOutputDefect.toolName
+        && !Object.hasOwn(defectsByTool, nextDriftState.pendingUnresolvedOutputDefect.toolName)
+      ) {
+        const legacyTool = String(nextDriftState.pendingUnresolvedOutputDefect.toolName);
+        defectsByTool[legacyTool] = nextDriftState.pendingUnresolvedOutputDefect;
+        if (!Object.hasOwn(streaksByTool, legacyTool)) {
+          streaksByTool[legacyTool] = normalizeNonNegativeInt(
+            nextDriftState.pendingUnresolvedOutputDefect.retryStreak,
+            0
+          );
+        }
       }
-    }
 
-    const isUnknownCommit = !effectiveOk && isEventMutating && (timedOut || explicitUnknownCommit);
-    const nextStatus = effectiveOk
-      ? 'COMMITTED'
-      : isUnknownCommit
-        ? 'UNKNOWN_COMMIT'
-        : contractOutcome && !contractOutcome.valid
-          ? contractOutcome.status
-          : 'FAILED';
-    let committedMutations = Number(sessionRow.committed_mutations || 0);
-    let committedReads = Number(sessionRow.committed_reads || 0);
-    let exploratoryReads = Number(sessionRow.exploratory_reads || 0);
-    let timeoutsWithPartialStdout = Number(sessionRow.timeouts_with_partial_stdout || 0);
-    let pending_diffs_count = Number(sessionRow.pending_diffs_count || 0);
-    let latest_verification_passed = Number(sessionRow.latest_verification_passed ?? 1);
+      let contractOutcome = null;
+      let effectiveOk = isOk;
+      if (hasContractCheck) {
+        const effectiveContract = explicitOutOfScope
+          ? {
+              ...(rawOutputContract && typeof rawOutputContract === 'object' && !Array.isArray(rawOutputContract)
+                ? rawOutputContract
+                : {}),
+              outOfScope: true
+            }
+          : rawOutputContract;
+        const report = validateToolOutputContract(toolOutputPayload, effectiveContract);
+        if (!report.valid) {
+          effectiveOk = false;
+          const rawMaxContractRetries =
+            safeParams.max_output_contract_retries
+            ?? safeParams.maxOutputContractRetries
+            ?? nextDriftState.maxOutputContractRetries
+            ?? 2;
+          const maxContractRetries = Number.isFinite(Number(rawMaxContractRetries))
+            ? Math.max(0, Math.trunc(Number(rawMaxContractRetries)))
+            : 2;
+          const priorStreak = normalizeNonNegativeInt(streaksByTool[eventToolName], 0);
+          const nextStreak =
+            report.status === 'OUT_OF_SCOPE_REFUSED' ? priorStreak : priorStreak + 1;
+          const capExceeded =
+            report.status === 'OUT_OF_SCOPE_REFUSED' || nextStreak > maxContractRetries;
 
-    if (timedOut) {
-      timeoutsWithPartialStdout += 1;
-    }
-
-    const mutatingWriteConfirmed = isOk && Number(eventRow.is_mutating) === 1;
-    if (effectiveOk || mutatingWriteConfirmed) {
-      if (Number(eventRow.is_mutating) === 1) {
-        committedMutations += 1;
-        const exemptCleanupDiff =
-          pending_diffs_count === 0
-          && latest_verification_passed === 1
-          && activeEvolvedRules.some(
-            (rule) =>
-              rule.action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF
-              && matchesEvolvedRule(rule, eventToolName, eventCommandText)
-          );
-        if (!exemptCleanupDiff) {
-          pending_diffs_count = Math.max(0, pending_diffs_count + pendingDiffsDelta);
-          if (pendingDiffsDelta > 0 && verificationPassed === undefined) {
-            latest_verification_passed = 0;
+          if (report.status === 'OUTPUT_CONTRACT_DEFECT') {
+            nextDriftState.toolOutputDefectsCaught =
+              normalizeNonNegativeInt(nextDriftState.toolOutputDefectsCaught, 0) + 1;
           }
+          if (!isEventMutating && isOk) {
+            nextDriftState.poisonedMemosPrevented =
+              normalizeNonNegativeInt(nextDriftState.poisonedMemosPrevented, 0) + 1;
+          }
+          let refusalRecorded = false;
+          if (capExceeded) {
+            nextDriftState.refusalOutcomes =
+              normalizeNonNegativeInt(nextDriftState.refusalOutcomes, 0) + 1;
+            refusalRecorded = true;
+          }
+          streaksByTool[eventToolName] = nextStreak;
+          const activePrompt = capExceeded
+            ? `${report.refusalMessage || 'Tool output verification failed repeatedly.'} Stop retrying and explicitly decline/abstain rather than guessing.`
+            : report.correctivePrompt;
+          const toolDefectObj = {
+            status: report.status,
+            toolName: eventToolName,
+            defects: report.defects,
+            retryStreak: nextStreak,
+            maxRetries: maxContractRetries,
+            capExceeded,
+            refusalRecorded,
+            correctivePrompt: activePrompt,
+            refusalMessage: report.refusalMessage
+          };
+          defectsByTool[eventToolName] = toolDefectObj;
+          nextDriftState.outputContractRetryStreaksByTool = streaksByTool;
+          nextDriftState.pendingOutputDefectsByTool = defectsByTool;
+          nextDriftState.outputContractRetryStreak = nextStreak;
+          nextDriftState.pendingUnresolvedOutputDefect = toolDefectObj;
+          contractOutcome = {
+            valid: false,
+            status: report.status,
+            defects: report.defects,
+            retryStreak: nextStreak,
+            maxRetries: maxContractRetries,
+            shouldRetry: !capExceeded && report.status !== 'OUT_OF_SCOPE_REFUSED',
+            capExceeded,
+            correctivePrompt: activePrompt,
+            refusalMessage: report.refusalMessage
+          };
+        } else {
+          contractOutcome = {
+            valid: true,
+            status: 'VALID',
+            defects: [],
+            retryStreak: 0,
+            maxRetries: null,
+            shouldRetry: false,
+            capExceeded: false,
+            correctivePrompt: null,
+            refusalMessage: null
+          };
         }
-      } else {
-        committedReads += 1;
-        if (Number(eventRow.is_foraging) === 1) {
-          exploratoryReads += 1;
+      }
+
+      if (effectiveOk) {
+        const existingForTool = Object.hasOwn(defectsByTool, eventToolName)
+          ? defectsByTool[eventToolName]
+          : null;
+        // Only clear this tool's unresolved defect if not cap-exceeded / out-of-scope, preventing unrelated tools from laundering defects.
+        const resolvedThisTool = Boolean(
+          existingForTool
+          && !existingForTool.capExceeded
+          && existingForTool.status !== 'OUT_OF_SCOPE_REFUSED'
+        );
+        if (resolvedThisTool) {
+          delete defectsByTool[eventToolName];
+          delete streaksByTool[eventToolName];
+          nextDriftState.outputContractRetryStreaksByTool = streaksByTool;
+          nextDriftState.pendingOutputDefectsByTool = defectsByTool;
         }
-        if (verificationPassed === undefined) {
-          const creditInlineVerify = activeEvolvedRules.some(
-            (rule) =>
-              rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY
-              && matchesEvolvedRule(rule, eventToolName, eventCommandText)
+        const remainingToolKeys = Object.keys(defectsByTool);
+        if (remainingToolKeys.length === 0) {
+          nextDriftState.outputContractRetryStreak = 0;
+          delete nextDriftState.pendingUnresolvedOutputDefect;
+        } else if (
+          nextDriftState.pendingUnresolvedOutputDefect
+          && nextDriftState.pendingUnresolvedOutputDefect.toolName === eventToolName
+          && resolvedThisTool
+        ) {
+          const nextPending = defectsByTool[remainingToolKeys[remainingToolKeys.length - 1]];
+          nextDriftState.pendingUnresolvedOutputDefect = nextPending;
+          nextDriftState.outputContractRetryStreak = normalizeNonNegativeInt(
+            nextPending?.retryStreak,
+            0
           );
-          if (creditInlineVerify) {
-            latest_verification_passed = 1;
-            if (clearPendingDiffs !== false) {
-              pending_diffs_count = 0;
+        }
+      }
+
+      const isUnknownCommit = !effectiveOk && isEventMutating && (timedOut || explicitUnknownCommit);
+      const nextStatus = effectiveOk
+        ? 'COMMITTED'
+        : isUnknownCommit
+          ? 'UNKNOWN_COMMIT'
+          : contractOutcome && !contractOutcome.valid
+            ? contractOutcome.status
+            : 'FAILED';
+      let committedMutations = Number(sessionRow.committed_mutations || 0);
+      let committedReads = Number(sessionRow.committed_reads || 0);
+      let exploratoryReads = Number(sessionRow.exploratory_reads || 0);
+      let timeoutsWithPartialStdout = Number(sessionRow.timeouts_with_partial_stdout || 0);
+      let pending_diffs_count = Number(sessionRow.pending_diffs_count || 0);
+      let latest_verification_passed = Number(sessionRow.latest_verification_passed ?? 1);
+
+      if (timedOut) {
+        timeoutsWithPartialStdout += 1;
+      }
+
+      const mutatingWriteConfirmed = isOk && Number(eventRow.is_mutating) === 1;
+      if (mutatingWriteConfirmed) {
+        const eventCreatedMs = Number(eventRow.created_at_ms ?? 0);
+        const eventRid = Number(eventRow._rid ?? 0);
+        const prevConfirmed =
+          nextDriftState.lastConfirmedMutation && typeof nextDriftState.lastConfirmedMutation === 'object'
+            ? nextDriftState.lastConfirmedMutation
+            : null;
+        if (
+          !prevConfirmed
+          || eventCreatedMs > Number(prevConfirmed.created_at_ms ?? 0)
+          || (
+            eventCreatedMs === Number(prevConfirmed.created_at_ms ?? 0)
+            && eventRid > Number(prevConfirmed.rid ?? 0)
+          )
+        ) {
+          nextDriftState.lastConfirmedMutation = {
+            event_id: eventRow.event_id,
+            created_at_ms: eventCreatedMs,
+            rid: eventRid
+          };
+        }
+      }
+
+      if (effectiveOk || mutatingWriteConfirmed) {
+        if (Number(eventRow.is_mutating) === 1) {
+          committedMutations += 1;
+          const exemptCleanupDiff =
+            pending_diffs_count === 0
+            && latest_verification_passed === 1
+            && activeEvolvedRules.some(
+              (rule) =>
+                rule.action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF
+                && matchesEvolvedRule(rule, eventToolName, eventCommandText)
+            );
+          if (!exemptCleanupDiff) {
+            pending_diffs_count = Math.max(0, pending_diffs_count + pendingDiffsDelta);
+            if (pendingDiffsDelta > 0 && verificationPassed === undefined) {
+              latest_verification_passed = 0;
+            }
+          }
+        } else {
+          committedReads += 1;
+          if (Number(eventRow.is_foraging) === 1) {
+            exploratoryReads += 1;
+          }
+          if (verificationPassed === undefined) {
+            const creditInlineVerify = activeEvolvedRules.some(
+              (rule) =>
+                rule.action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY
+                && matchesEvolvedRule(rule, eventToolName, eventCommandText)
+            );
+            if (creditInlineVerify) {
+              latest_verification_passed = 1;
+              if (clearPendingDiffs !== false) {
+                pending_diffs_count = 0;
+              }
             }
           }
         }
       }
-    }
 
-    if (typeof verificationPassed === 'boolean') {
-      latest_verification_passed = verificationPassed ? 1 : 0;
-      if (verificationPassed === true && clearPendingDiffs !== false) {
-        pending_diffs_count = 0;
-      }
-    }
-
-    const rawPassedCases =
-      safeParams.passed_cases !== undefined ? safeParams.passed_cases : safeParams.passedCases;
-    const passedCases = isFiniteNumericInput(rawPassedCases) ? Number(rawPassedCases) : undefined;
-    const rawTotalCases =
-      safeParams.total_cases !== undefined ? safeParams.total_cases : safeParams.totalCases;
-    const totalCases = isFiniteNumericInput(rawTotalCases) ? Number(rawTotalCases) : undefined;
-    const resetMutationStall = Boolean(
-      safeParams.reset_mutation_stall === true || safeParams.resetMutationStall === true
-    );
-
-    if (isEventMutating && (nextStatus === 'COMMITTED' || nextStatus === 'UNKNOWN_COMMIT')) {
-      const extraMutated = safeParams.mutated_paths ?? safeParams.mutatedPaths ?? null;
-      const touchedPaths = extractMutatedPathsFromArgs(eventArgs, extraMutated);
-      if (touchedPaths.length > 0) {
-        const mutatedSet = new Set(
-          Array.isArray(nextDriftState.sessionMutatedPaths)
-            ? nextDriftState.sessionMutatedPaths
-                .map((p) => normalizeTrackedRelPath(p))
-                .filter(Boolean)
-            : []
-        );
-        for (const tp of touchedPaths) {
-          mutatedSet.add(tp);
+      if (typeof verificationPassed === 'boolean') {
+        latest_verification_passed = verificationPassed ? 1 : 0;
+        if (verificationPassed === true && clearPendingDiffs !== false) {
+          pending_diffs_count = 0;
         }
-        nextDriftState.sessionMutatedPaths = Array.from(mutatedSet);
-      }
-    }
-
-    const shouldEvalMutationStall =
-      (effectiveOk && isEventMutating)
-      || typeof verificationPassed === 'boolean'
-      || Number.isFinite(Number(passedCases));
-
-    if (shouldEvalMutationStall || resetMutationStall) {
-      const priorMutStall =
-        nextDriftState.mutationStall && typeof nextDriftState.mutationStall === 'object'
-          ? nextDriftState.mutationStall
-          : {};
-      let nextMutStall = {
-        stalledStreak: normalizeNonNegativeInt(priorMutStall.stalledStreak, 0),
-        bestPassedCases: isFiniteNumericInput(priorMutStall.bestPassedCases)
-          ? Math.max(0, Math.trunc(Number(priorMutStall.bestPassedCases)))
-          : null,
-        mutationsSinceLastEval: normalizeNonNegativeInt(priorMutStall.mutationsSinceLastEval, 0),
-        stalledHolds: normalizeNonNegativeInt(priorMutStall.stalledHolds, 0)
-      };
-
-      if (shouldEvalMutationStall) {
-        const stallEval = evaluateMutationStallGuard({
-          priorState: nextMutStall,
-          isMutating: effectiveOk && isEventMutating,
-          passedCases,
-          totalCases,
-          verificationPassed,
-          maxStalledMutations: nextDriftState.maxStalledMutations ?? 3
-        });
-        nextMutStall = stallEval.nextState;
       }
 
-      if (resetMutationStall) {
-        nextMutStall = {
-          ...nextMutStall,
-          stalledStreak: 0,
-          mutationsSinceLastEval: 0
+      const rawPassedCases =
+        safeParams.passed_cases !== undefined ? safeParams.passed_cases : safeParams.passedCases;
+      const passedCases = isFiniteNumericInput(rawPassedCases) ? Number(rawPassedCases) : undefined;
+      const rawTotalCases =
+        safeParams.total_cases !== undefined ? safeParams.total_cases : safeParams.totalCases;
+      const totalCases = isFiniteNumericInput(rawTotalCases) ? Number(rawTotalCases) : undefined;
+      const resetMutationStall = Boolean(
+        safeParams.reset_mutation_stall === true || safeParams.resetMutationStall === true
+      );
+
+      if (
+        isEventMutating
+        && (mutatingWriteConfirmed || nextStatus === 'COMMITTED' || nextStatus === 'UNKNOWN_COMMIT')
+      ) {
+        const extraMutated = safeParams.mutated_paths ?? safeParams.mutatedPaths ?? null;
+        const touchedPaths = extractMutatedPathsFromArgs(eventArgs, extraMutated);
+        if (touchedPaths.length > 0) {
+          const mutatedSet = new Set(
+            Array.isArray(nextDriftState.sessionMutatedPaths)
+              ? nextDriftState.sessionMutatedPaths
+                  .map((p) => normalizeTrackedRelPath(p))
+                  .filter(Boolean)
+              : []
+          );
+          for (const tp of touchedPaths) {
+            mutatedSet.add(tp);
+          }
+          nextDriftState.sessionMutatedPaths = Array.from(mutatedSet);
+        }
+      }
+
+      const shouldEvalMutationStall =
+        mutatingWriteConfirmed
+        || typeof verificationPassed === 'boolean'
+        || Number.isFinite(Number(passedCases));
+
+      if (shouldEvalMutationStall || resetMutationStall) {
+        const priorMutStall =
+          nextDriftState.mutationStall && typeof nextDriftState.mutationStall === 'object'
+            ? nextDriftState.mutationStall
+            : {};
+        let nextMutStall = {
+          stalledStreak: normalizeNonNegativeInt(priorMutStall.stalledStreak, 0),
+          bestPassedCases: isFiniteNumericInput(priorMutStall.bestPassedCases)
+            ? Math.max(0, Math.trunc(Number(priorMutStall.bestPassedCases)))
+            : null,
+          mutationsSinceLastEval: normalizeNonNegativeInt(priorMutStall.mutationsSinceLastEval, 0),
+          stalledHolds: normalizeNonNegativeInt(priorMutStall.stalledHolds, 0)
         };
-      }
 
-      nextDriftState.mutationStall = nextMutStall;
-    }
-
-    const rawRegroundDigests =
-      safeParams.reground_file_digests ?? safeParams.regroundFileDigests ?? null;
-    let updatedFileDigestsJson = null;
-    let updatedFileDigestsMap = null;
-    if (
-      rawRegroundDigests
-      && typeof rawRegroundDigests === 'object'
-      && !Array.isArray(rawRegroundDigests)
-    ) {
-      const mergedDigests = Object.assign(
-        Object.create(null),
-        safeParseJsonObject(sessionRow.file_digests_json)
-      );
-      for (const [rk, rv] of Object.entries(rawRegroundDigests)) {
-        const nk = normalizeTrackedRelPath(rk);
-        if (!nk) continue;
-        if (rv === null || rv === undefined || rv === '') {
-          delete mergedDigests[nk];
-        } else {
-          mergedDigests[nk] = String(rv);
+        if (shouldEvalMutationStall) {
+          const stallEval = evaluateMutationStallGuard({
+            priorState: nextMutStall,
+            isMutating: mutatingWriteConfirmed,
+            passedCases,
+            totalCases,
+            verificationPassed,
+            maxStalledMutations: nextDriftState.maxStalledMutations ?? 3
+          });
+          nextMutStall = stallEval.nextState;
         }
-      }
-      updatedFileDigestsMap = mergedDigests;
-      updatedFileDigestsJson = JSON.stringify(mergedDigests);
-    }
 
-    const rawReconciledOutcome = String(
-      safeParams.reconciled_outcome ?? safeParams.reconciledOutcome ?? ''
-    ).trim().toUpperCase();
-    const readConsistency = String(
-      safeParams.read_consistency ?? safeParams.readConsistency ?? ''
-    ).trim().toUpperCase();
-    const isNonAuthoritativeRead =
-      readConsistency === 'EVENTUAL'
-      || safeParams.authoritative_read === false
-      || safeParams.authoritativeRead === false;
-    const effectiveReconciledOutcome =
-      rawReconciledOutcome === 'ALREADY_APPLIED'
-        ? 'ALREADY_APPLIED'
-        : isNonAuthoritativeRead
-          ? 'INCONCLUSIVE'
-          : rawReconciledOutcome;
-    const reconciledCallSig = String(
-      safeParams.reconciled_call_signature ?? safeParams.reconciledCallSignature ?? ''
-    ).trim();
-    const nextEventIssuesJson =
-      contractOutcome && !contractOutcome.valid
-        ? JSON.stringify(contractOutcome.defects)
-        : effectiveOk && !isEventMutating && effectiveReconciledOutcome === 'INCONCLUSIVE'
-          ? JSON.stringify([{ code: 'RECONCILIATION_INCONCLUSIVE' }])
-          : String(eventRow.issues_json || '[]');
-
-    // Advance verdict-free PrismGuard State Tracker strictly on confirmed `COMMITTED` outcomes (`arXiv:2612.06137`)
-    if (nextStatus === 'COMMITTED') {
-      const basePrismState =
-        nextDriftState.prismState
-        && typeof nextDriftState.prismState === 'object'
-        && nextDriftState.prismState.taskIntent
-          ? nextDriftState.prismState
-          : createPrismInitialState({
-              goal: sessionRow.goal,
-              allowedScopes: safeParseJsonArray(sessionRow.allowed_scopes_json)
-            });
-      let obsForPrism = truncatedPreview;
-      if (typeof toolOutputPayload === 'string') {
-        obsForPrism = toolOutputPayload.slice(0, 16384);
-      } else if (toolOutputPayload !== undefined && toolOutputPayload !== null) {
-        const serializedToolOutput = safeSerializeLiteralArgs(toolOutputPayload, 16384);
-        if (serializedToolOutput && serializedToolOutput !== '{}') {
-          obsForPrism = serializedToolOutput;
+        if (resetMutationStall) {
+          nextMutStall = {
+            ...nextMutStall,
+            stalledStreak: 0,
+            mutationsSinceLastEval: 0
+          };
         }
-      }
-      nextDriftState.prismState = advancePrismState(basePrismState, {
-        status: 'COMMITTED',
-        toolName: eventToolName,
-        args: eventArgs,
-        observation: obsForPrism
-      });
-    }
 
-    const now = Date.now();
-    db.transaction(() => {
-      db.run(
+        nextDriftState.mutationStall = nextMutStall;
+      }
+
+      const rawRegroundDigests =
+        safeParams.reground_file_digests ?? safeParams.regroundFileDigests ?? null;
+      let updatedFileDigestsJson = null;
+      let updatedFileDigestsMap = null;
+      if (
+        rawRegroundDigests
+        && typeof rawRegroundDigests === 'object'
+        && !Array.isArray(rawRegroundDigests)
+      ) {
+        const mergedDigests = Object.assign(
+          Object.create(null),
+          safeParseJsonObject(sessionRow.file_digests_json)
+        );
+        for (const [rk, rv] of Object.entries(rawRegroundDigests)) {
+          const nk = normalizeTrackedRelPath(rk);
+          if (!nk) continue;
+          if (rv === null || rv === undefined || rv === '') {
+            delete mergedDigests[nk];
+          } else {
+            mergedDigests[nk] = String(rv);
+          }
+        }
+        updatedFileDigestsMap = mergedDigests;
+        updatedFileDigestsJson = JSON.stringify(mergedDigests);
+      }
+
+      const rawReconciledOutcome = String(
+        safeParams.reconciled_outcome ?? safeParams.reconciledOutcome ?? ''
+      ).trim().toUpperCase();
+      const readConsistency = String(
+        safeParams.read_consistency ?? safeParams.readConsistency ?? ''
+      ).trim().toUpperCase();
+      const isNonAuthoritativeRead =
+        readConsistency === 'EVENTUAL'
+        || safeParams.authoritative_read === false
+        || safeParams.authoritativeRead === false;
+      const effectiveReconciledOutcome =
+        rawReconciledOutcome === 'ALREADY_APPLIED'
+          ? 'ALREADY_APPLIED'
+          : isNonAuthoritativeRead
+            ? 'INCONCLUSIVE'
+            : rawReconciledOutcome;
+      const reconciledCallSig = String(
+        safeParams.reconciled_call_signature ?? safeParams.reconciledCallSignature ?? ''
+      ).trim();
+      const nextEventIssuesJson =
+        contractOutcome && !contractOutcome.valid
+          ? JSON.stringify(contractOutcome.defects)
+          : effectiveOk && !isEventMutating && effectiveReconciledOutcome === 'INCONCLUSIVE'
+            ? JSON.stringify([{ code: 'RECONCILIATION_INCONCLUSIVE' }])
+            : String(eventRow.issues_json || '[]');
+
+      // Advance verdict-free PrismGuard State Tracker strictly on confirmed `COMMITTED` outcomes (`arXiv:2612.06137`)
+      if (nextStatus === 'COMMITTED') {
+        const basePrismState =
+          nextDriftState.prismState
+          && typeof nextDriftState.prismState === 'object'
+          && nextDriftState.prismState.taskIntent
+            ? nextDriftState.prismState
+            : createPrismInitialState({
+                goal: sessionRow.goal,
+                allowedScopes: safeParseJsonArray(sessionRow.allowed_scopes_json)
+              });
+        let obsForPrism = truncatedPreview;
+        if (typeof toolOutputPayload === 'string') {
+          obsForPrism = toolOutputPayload.slice(0, 16384);
+        } else if (toolOutputPayload !== undefined && toolOutputPayload !== null) {
+          const serializedToolOutput = safeSerializeLiteralArgs(toolOutputPayload, 16384);
+          if (serializedToolOutput && serializedToolOutput !== '{}') {
+            obsForPrism = serializedToolOutput;
+          }
+        }
+        nextDriftState.prismState = advancePrismState(basePrismState, {
+          status: 'COMMITTED',
+          toolName: eventToolName,
+          args: eventArgs,
+          observation: obsForPrism
+        });
+      }
+
+      const now = Date.now();
+      const executionConfirmedVal = mutatingWriteConfirmed || nextStatus === 'COMMITTED' ? 1 : 0;
+      const updateRes = db.run(
         `UPDATE grounded_events
-         SET status = ?, issues_json = ?, result_preview = ?, updated_at_ms = ?
-         WHERE event_id = ? AND session_id = ?`,
-        [nextStatus, nextEventIssuesJson, truncatedPreview, now, eventRow.event_id, sessionId]
+         SET status = ?, execution_confirmed = ?, issues_json = ?, result_preview = ?, updated_at_ms = ?
+         WHERE event_id = ? AND session_id = ? AND status = 'PENDING'`,
+        [nextStatus, executionConfirmedVal, nextEventIssuesJson, truncatedPreview, now, eventRow.event_id, sessionId]
       );
+      if (Number(updateRes?.changes ?? 0) !== 1) {
+        outcomeErrorEnvelope = errorEnvelope(
+          'NOT_FOUND',
+          'Matching PENDING tool event was already finalized',
+          {
+            session_id: sessionId,
+            event_id: eventRow.event_id,
+            call_signature: eventRow.call_signature || null
+          },
+          'krusch_grounded_outcome'
+        );
+        return;
+      }
+
       if (effectiveOk && !isEventMutating && effectiveReconciledOutcome === 'ALREADY_APPLIED') {
         const lastCommittedMutRow = db.queryOne(
           `SELECT COALESCE(MAX(rowid), 0) AS max_rowid
            FROM grounded_events
-           WHERE session_id = ? AND is_mutating = 1 AND status = 'COMMITTED'`,
+           WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1)`,
           [sessionId]
         );
         const lastCommittedMutRowId = Number(lastCommittedMutRow?.max_rowid ?? 0);
@@ -6196,8 +6523,8 @@ export function createGroundedSessionEngine({
         if (targetUcRow?.event_id) {
           db.run(
             `UPDATE grounded_events
-             SET status = 'COMMITTED', updated_at_ms = ?
-             WHERE event_id = ? AND session_id = ?`,
+             SET status = 'COMMITTED', execution_confirmed = 1, updated_at_ms = ?
+             WHERE event_id = ? AND session_id = ? AND status = 'UNKNOWN_COMMIT'`,
             [now, targetUcRow.event_id, sessionId]
           );
           committedMutations += 1;
@@ -6224,6 +6551,7 @@ export function createGroundedSessionEngine({
           });
         }
       }
+
       db.run(
         `UPDATE grounded_sessions
          SET committed_mutations = ?,
@@ -6249,7 +6577,45 @@ export function createGroundedSessionEngine({
           sessionId
         ]
       );
+
+      outcomeResult = {
+        sessionRow,
+        eventRow,
+        eventArgs,
+        nextStatus,
+        effectiveOk,
+        mutatingWriteConfirmed,
+        isUnknownCommit,
+        truncatedPreview,
+        formattedTimeout,
+        updatedFileDigestsMap,
+        pending_diffs_count,
+        latest_verification_passed,
+        nextDriftState,
+        contractOutcome
+      };
     });
+
+    if (outcomeErrorEnvelope) {
+      return outcomeErrorEnvelope;
+    }
+
+    const {
+      sessionRow,
+      eventRow,
+      eventArgs,
+      nextStatus,
+      effectiveOk,
+      mutatingWriteConfirmed,
+      isUnknownCommit,
+      truncatedPreview,
+      formattedTimeout,
+      updatedFileDigestsMap,
+      pending_diffs_count,
+      latest_verification_passed,
+      nextDriftState,
+      contractOutcome
+    } = outcomeResult;
 
     if (updatedFileDigestsMap) {
       const tracker = getOrHydrateTracker(sessionRow);
@@ -6374,7 +6740,6 @@ export function createGroundedSessionEngine({
       ?? safeParams.verificationCommand
       ?? null;
 
-    const verifyNudgesUsed = Number(sessionRow.verify_nudges_used || 0);
     const storedDriftState = safeParseJsonObject(sessionRow.drift_state_json);
     const diffVerifyNudges = normalizeNonNegativeInt(storedDriftState.diffVerifyNudges, 0);
     const contractDefectNudges = normalizeNonNegativeInt(storedDriftState.contractDefectNudges, 0);
@@ -6674,6 +7039,7 @@ export function createGroundedSessionEngine({
     }
 
     // Gate 1.95: Post-Episode Read-Only SQL-State Invariant Oracle (`arXiv:2612.01881` — EnterpriseSim)
+    // Fail closed when invariants are configured even if stateDb is omitted or retry budget is exhausted.
     const activeSqlInvariants =
       safeParams.sql_state_invariants
       ?? safeParams.sqlStateInvariants
@@ -6681,40 +7047,85 @@ export function createGroundedSessionEngine({
       ?? null;
     const stopStateDb = safeParams.state_db ?? safeParams.stateDb ?? null;
     if (
-      stopStateDb
-      && Array.isArray(activeSqlInvariants)
+      Array.isArray(activeSqlInvariants)
       && activeSqlInvariants.length > 0
       && toolCalls.length === 0
       && !isAbstention
-      && sqlInvariantNudges < maxDefectRetries
     ) {
-      const sqlReport = evaluateSqlStateInvariants({
-        stateDb: stopStateDb,
-        invariants: activeSqlInvariants
-      });
+      const sqlReport = stopStateDb
+        ? evaluateSqlStateInvariants({
+            stateDb: stopStateDb,
+            invariants: activeSqlInvariants
+          })
+        : {
+            valid: false,
+            latencyMs: 0,
+            violations: [
+              {
+                id: 'MISSING_STATE_DB',
+                code: WRITE_COMMIT_DEFECT_CODES.SQL_STATE_INVARIANT_VIOLATION,
+                message: 'SQL-state invariant verification is configured, but no stateDb handle was supplied.'
+              }
+            ],
+            correctivePrompt:
+              'Cannot approve completion: SQL-state invariant oracle is configured without a stateDb handle. Supply stateDb to verify invariants before stopping.'
+          };
       if (!sqlReport.valid) {
-        const nextDriftSql = {
+        if (sqlInvariantNudges < Math.max(1, maxDefectRetries)) {
+          const nextDriftSql = {
+            ...storedDriftState,
+            sqlInvariantNudges: sqlInvariantNudges + 1,
+            sqlStateGateBlocks: normalizeNonNegativeInt(storedDriftState.sqlStateGateBlocks, 0) + 1
+          };
+          db.run(
+            `UPDATE grounded_sessions
+             SET verify_nudges_used = verify_nudges_used + 1,
+                 output_defects_caught = output_defects_caught + 1,
+                 drift_state_json = ?,
+                 updated_at_ms = ?
+             WHERE session_id = ?`,
+            [JSON.stringify(nextDriftSql), now, sessionId]
+          );
+
+          return okEnvelope(
+            'krusch_grounded_verify_stop',
+            `Stop blocked by SQL-state invariant oracle (${sqlReport.violations.length} violation(s))`,
+            {
+              allowStop: false,
+              shouldNudge: true,
+              action: 'FORCE_REPAIR_SQL_STATE',
+              reason: WRITE_COMMIT_DEFECT_CODES.SQL_STATE_INVARIANT_VIOLATION,
+              violations: sqlReport.violations,
+              gateLatencyMs: sqlReport.latencyMs,
+              nudgePrompt: sqlReport.correctivePrompt,
+              correctivePrompt: sqlReport.correctivePrompt,
+              scaleTier: scaleProfile.tier
+            }
+          );
+        }
+
+        purgeSessionStreaks();
+        const nextDriftAbort = {
           ...storedDriftState,
-          sqlInvariantNudges: sqlInvariantNudges + 1,
           sqlStateGateBlocks: normalizeNonNegativeInt(storedDriftState.sqlStateGateBlocks, 0) + 1
         };
         db.run(
           `UPDATE grounded_sessions
-           SET verify_nudges_used = verify_nudges_used + 1,
+           SET status = 'ABORTED',
                output_defects_caught = output_defects_caught + 1,
                drift_state_json = ?,
                updated_at_ms = ?
            WHERE session_id = ?`,
-          [JSON.stringify(nextDriftSql), now, sessionId]
+          [JSON.stringify(nextDriftAbort), now, sessionId]
         );
 
         return okEnvelope(
           'krusch_grounded_verify_stop',
-          `Stop blocked by SQL-state invariant oracle (${sqlReport.violations.length} violation(s))`,
+          `Stop aborted by SQL-state invariant oracle (${sqlReport.violations.length} violation(s))`,
           {
             allowStop: false,
-            shouldNudge: true,
-            action: 'FORCE_REPAIR_SQL_STATE',
+            shouldNudge: false,
+            action: 'ABORT_SQL_STATE_VIOLATION',
             reason: WRITE_COMMIT_DEFECT_CODES.SQL_STATE_INVARIANT_VIOLATION,
             violations: sqlReport.violations,
             gateLatencyMs: sqlReport.latencyMs,
@@ -6869,6 +7280,20 @@ export function createGroundedSessionEngine({
       if (!pendingContractDefect.refusalRecorded) {
         nextDriftClean.refusalOutcomes =
           normalizeNonNegativeInt(nextDriftClean.refusalOutcomes, 0) + 1;
+      }
+      if (
+        nextDriftClean.pendingOutputDefectsByTool
+        && typeof nextDriftClean.pendingOutputDefectsByTool === 'object'
+        && pendingContractDefect.toolName
+      ) {
+        const nextByTool = { ...nextDriftClean.pendingOutputDefectsByTool };
+        delete nextByTool[pendingContractDefect.toolName];
+        nextDriftClean.pendingOutputDefectsByTool = nextByTool;
+        if (nextDriftClean.outputContractRetryStreaksByTool && typeof nextDriftClean.outputContractRetryStreaksByTool === 'object') {
+          const nextStreaks = { ...nextDriftClean.outputContractRetryStreaksByTool };
+          delete nextStreaks[pendingContractDefect.toolName];
+          nextDriftClean.outputContractRetryStreaksByTool = nextStreaks;
+        }
       }
       delete nextDriftClean.pendingUnresolvedOutputDefect;
       db.run(

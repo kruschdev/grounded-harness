@@ -160,7 +160,8 @@ export async function runDeterministicHarnessBenchmark() {
   }
 }
 
-export const cli = defineCli({
+export const cli = (() => {
+  const baseCli = defineCli({
   name: 'krusch-grounded-harness',
   version: '0.2.2',
   description: 'Turn-0 Grounded, Scale-Aware, Low-Tool-Call Harness CLI & MCP Server',
@@ -364,7 +365,7 @@ export const cli = defineCli({
         'traj-dir': { type: 'string', short: 't', default: '' },
         teacher: { type: 'boolean', default: false },
         provider: { type: 'string', default: 'ollama' },
-        model: { type: 'string', short: 'm', default: 'qwen3-coder-30b-moe:latest' },
+        model: { type: 'string', short: 'm', default: 'qwen4-35b-a3b:arete-wave82' },
         'api-url': { type: 'string', default: '' },
         out: { type: 'string', short: 'o', default: '' },
         'html-probe': { type: 'string', default: '' },
@@ -387,7 +388,7 @@ export const cli = defineCli({
           trajDirs,
           useTeacher: Boolean(values.teacher),
           provider: values.provider || 'ollama',
-          model: values.model || 'qwen3-coder-30b-moe:latest',
+          model: values.model || 'qwen4-35b-a3b:arete-wave82',
           apiUrl: values['api-url'] || undefined,
           outputPath: values.out || '',
           htmlProbePath: values['html-probe'] || '',
@@ -447,15 +448,16 @@ export const cli = defineCli({
           dbPath: values['db-path'] || config.dbPath,
           connect: true
         });
-        await new Promise((resolve) => {
+        await new Promise((resolve, reject) => {
           let closed = false;
           const done = () => {
             if (closed) return;
             closed = true;
             process.stdin.removeListener('end', done);
             process.stdin.removeListener('close', done);
-            mcpSrv.close();
-            resolve();
+            Promise.resolve()
+              .then(() => mcpSrv.close())
+              .then(resolve, reject);
           };
           process.stdin.once('end', done);
           process.stdin.once('close', done);
@@ -467,10 +469,13 @@ export const cli = defineCli({
     serve: {
       summary: 'Start HTTP Control Gateway on configured port (default 3782)',
       options: {
+        host: { type: 'string', default: config.host },
         port: { type: 'string', short: 'p', default: String(config.port) },
         'db-path': { type: 'string', default: config.dbPath }
       },
       run: async ({ values, io }) => {
+        const rawHost = typeof values.host === 'string' ? values.host.trim() : '';
+        const listenHost = rawHost || config.host;
         const rawPort = String(values.port ?? '').trim();
         const parsedPort = rawPort === '' ? Number.NaN : Number(rawPort);
         const requestedPort =
@@ -489,22 +494,67 @@ export const cli = defineCli({
             reject(err);
           };
           server.once('error', onError);
-          server.listen(requestedPort, () => {
+          server.listen(requestedPort, listenHost, () => {
             server.removeListener('error', onError);
             const addr = server.address();
             if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
               actualPort = addr.port;
             }
-            io.stdout(`${config.serviceName} listening on port ${actualPort}`);
+            io.stdout(`${config.serviceName} listening on ${listenHost}:${actualPort}`);
             resolve();
           });
         });
         attachGracefulShutdown(server, [close], { logger });
-        return okEnvelope('krusch_grounded_serve', `Listening on port ${actualPort}`, { port: actualPort });
+        return okEnvelope('krusch_grounded_serve', `Listening on ${listenHost}:${actualPort}`, {
+          host: listenHost,
+          port: actualPort
+        });
       }
     }
   }
-});
+  });
+
+  function sanitizeMcpArgv(argv) {
+    if (!Array.isArray(argv)) return argv;
+    const rawArgs = argv.map((arg) => String(arg));
+    const valueFlags = new Set(['--db-path', '--port', '-p', '--host', '-m', '--model']);
+    let firstPositional = null;
+    for (let i = 0; i < rawArgs.length; i += 1) {
+      const tok = rawArgs[i];
+      if (tok === '--') break;
+      if (tok.startsWith('-')) {
+        if (valueFlags.has(tok) && !tok.includes('=')) {
+          i += 1;
+        }
+        continue;
+      }
+      firstPositional = tok;
+      break;
+    }
+    if (firstPositional !== 'mcp') {
+      return rawArgs;
+    }
+    const cleaned = [];
+    let stopFlags = false;
+    for (const tok of rawArgs) {
+      if (tok === '--') {
+        stopFlags = true;
+        cleaned.push(tok);
+        continue;
+      }
+      if (!stopFlags && (tok === '--json' || tok === '-j' || tok.startsWith('--json='))) {
+        continue;
+      }
+      cleaned.push(tok);
+    }
+    return cleaned;
+  }
+
+  return {
+    ...baseCli,
+    run: (argv = process.argv.slice(2), io = {}) => baseCli.run(sanitizeMcpArgv(argv), io)
+  };
+})();
 
 function resolveRealPath(targetPath) {
   try {

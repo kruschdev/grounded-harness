@@ -386,8 +386,16 @@ export function buildServer({
           );
           return;
         }
+        if (Array.isArray(body.documents) && body.documents.length > 2000) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'documents array must contain at most 2000 entries', { field: 'documents' }, 'krusch_grounded_premise_gate'),
+            400
+          );
+          return;
+        }
         const dfIndex = Array.isArray(body.documents)
-          ? buildDocumentFrequencyIndex(body.documents.slice(0, 2000))
+          ? buildDocumentFrequencyIndex(body.documents)
           : (body.dfIndex && typeof body.dfIndex === 'object' && !Array.isArray(body.dfIndex) ? body.dfIndex : { docCount: 0, byToken: {} });
         const premiseGate = evaluatePremiseGate(body.question, dfIndex, {
           intent: typeof body.intent === 'string' ? body.intent : ''
@@ -439,16 +447,32 @@ export function buildServer({
           );
           return;
         }
+        if (body.existingRows.length > 500) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'existingRows array must contain at most 500 entries', { field: 'existingRows' }, 'krusch_grounded_evidence_displace'),
+            400
+          );
+          return;
+        }
+        if (body.incomingRows.length > 100) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'incomingRows array must contain at most 100 entries', { field: 'incomingRows' }, 'krusch_grounded_evidence_displace'),
+            400
+          );
+          return;
+        }
         const result = displaceEvidenceTokenNeutral(
-          body.existingRows.slice(0, 500),
-          body.incomingRows.slice(0, 100),
+          body.existingRows,
+          body.incomingRows,
           {
             tokenCap: typeof body.tokenCap === 'number' ? body.tokenCap : 0,
             strictSwap: typeof body.strictSwap === 'boolean' ? body.strictSwap : undefined,
             enforceHardCap: typeof body.enforceHardCap === 'boolean' ? body.enforceHardCap : true,
             maxIncoming: typeof body.maxIncoming === 'number' ? body.maxIncoming : 8,
             rowOverheadTokens: typeof body.rowOverheadTokens === 'number' ? body.rowOverheadTokens : 8,
-            chronologicalOrder: Boolean(body.chronologicalOrder)
+            chronologicalOrder: body.chronologicalOrder === true
           }
         );
         respondEnvelope(
@@ -491,7 +515,8 @@ export function buildServer({
 
       'POST /api/tool/validate-write-commit': (ctx) => {
         const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
-        const toolName = String(body.toolName ?? body.tool_name ?? '').trim();
+        const rawToolName = body.toolName !== undefined ? body.toolName : body.tool_name;
+        const toolName = typeof rawToolName === 'string' ? rawToolName.trim() : '';
         if (!toolName) {
           respondEnvelope(
             ctx,
@@ -597,8 +622,10 @@ export function buildServer({
 
       'POST /api/components/evaluate-trial': (ctx) => {
         const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
-        const configId = String(body.configId ?? body.config_id ?? '').trim();
-        const scaleTier = String(body.scaleTier ?? body.scale_tier ?? '').trim();
+        const rawConfigId = body.configId !== undefined ? body.configId : body.config_id;
+        const rawScaleTier = body.scaleTier !== undefined ? body.scaleTier : body.scale_tier;
+        const configId = typeof rawConfigId === 'string' ? rawConfigId.trim() : '';
+        const scaleTier = typeof rawScaleTier === 'string' ? rawScaleTier.trim() : '';
         if (!configId || !Object.hasOwn(SCALE_TIERS, scaleTier)) {
           respondEnvelope(
             ctx,

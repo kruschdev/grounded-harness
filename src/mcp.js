@@ -100,6 +100,10 @@ export const GROUNDED_MCP_TOOLS = [
         activeParamsB: { type: 'number' },
         totalParamsB: { type: 'number' },
         thinkingEnabled: { type: 'boolean' },
+        thinkingLevel: { type: 'string' },
+        reasoningEffort: { type: 'string' },
+        explicitTier: { type: 'string' },
+        preferThinkingStepForSmallActive: { type: 'boolean' },
         anchor_date: { type: 'string', description: 'Optional ISO anchor date (YYYY-MM-DD).' },
         prefix_hash: { type: 'string', description: 'Optional 64-char Turn-0 prompt cache prefix hash.' },
         seen_chunk_ids: { type: 'array', items: { type: 'string' } },
@@ -113,7 +117,16 @@ export const GROUNDED_MCP_TOOLS = [
           description: 'Consecutive zero-progress verified edit cycles before STALLED_MUTATION_LOOP hold (default 3).'
         },
         allowed_scopes: { type: 'array', items: { type: 'string' } },
-        max_bulk_limit: { type: 'integer' }
+        max_bulk_limit: { type: 'integer' },
+        enable_auth_drift_guard: { type: 'boolean' },
+        enable_dart_boundary_guard: { type: 'boolean' },
+        enable_prism_guard: { type: 'boolean', description: 'Opt in to PrismGuard 1-token safety question gating.' },
+        include_privacy_questions: { type: 'boolean' },
+        authorized_recipients: { type: 'array', items: { type: 'string' } },
+        excluded_topics: { type: 'array', items: { type: 'string' } },
+        prism_model: { type: 'string' },
+        write_commit_rules: { type: 'array', items: { type: 'object' } },
+        sql_state_invariants: { type: 'array', items: { type: 'object' } }
       }
     }
   }),
@@ -140,7 +153,24 @@ export const GROUNDED_MCP_TOOLS = [
         allow_stalled_mutation: {
           type: 'boolean',
           description: 'Explicitly override STALLED_MUTATION_LOOP hold after human guidance (INV-GH-13).'
-        }
+        },
+        enable_auth_drift_guard: { type: 'boolean' },
+        enable_dart_boundary_guard: { type: 'boolean' },
+        enable_prism_guard: { type: 'boolean' },
+        include_privacy_questions: { type: 'boolean' },
+        evaluate_reads: { type: 'boolean' },
+        prism_endpoint: { type: 'string' },
+        prism_model: { type: 'string' },
+        prism_block_threshold: { type: 'number' },
+        prism_hold_threshold: { type: 'number' },
+        prism_timeout_ms: { type: 'integer' },
+        prism_questions: { type: 'array', items: { type: 'object' } },
+        max_literal_arg_chars: { type: 'integer' },
+        allowed_scopes: { type: 'array', items: { type: 'string' } },
+        max_bulk_limit: { type: 'integer' },
+        tool_schema: { type: 'object' },
+        write_commit_rules: { type: 'array', items: { type: 'object' } },
+        state_snapshot: { type: 'object' }
       }
     }
   }),
@@ -170,7 +200,21 @@ export const GROUNDED_MCP_TOOLS = [
         total_cases: { type: 'integer', description: 'Total test/replay case count for INV-GH-13 progress tracking.' },
         reset_mutation_stall: { type: 'boolean', description: 'Reset stalled mutation streak after user clarification.' },
         mutated_paths: { type: 'array', items: { type: 'string' }, description: 'Explicit session-mutated relative paths.' },
-        reground_file_digests: { type: 'object', description: 'Refreshed baseline SHA-256 file digests after re-grounding.' }
+        reground_file_digests: { type: 'object', description: 'Refreshed baseline SHA-256 file digests after re-grounding.' },
+        tool_output: { description: 'Structured or scalar tool output evaluated against output_contract.' },
+        output_contract: { type: 'object', description: 'Deterministic post-tool output schema/unit/citation contract.' },
+        out_of_scope: { type: 'boolean' },
+        max_output_contract_retries: { type: 'integer' },
+        unknown_commit: { type: 'boolean' },
+        clear_pending_diffs: { type: 'boolean' },
+        reconciled_outcome: { type: 'string' },
+        reconciled_call_signature: { type: 'string' },
+        read_consistency: { type: 'string' },
+        authoritative_read: { type: 'boolean' },
+        timeout_ms: { type: 'integer' },
+        timeout_seconds: { type: 'number' },
+        stderr: { type: 'string' },
+        max_stdout_chars: { type: 'integer' }
       }
     }
   }),
@@ -191,7 +235,13 @@ export const GROUNDED_MCP_TOOLS = [
         assistant_text: { type: 'string', description: 'Final assistant response text.' },
         candidate_answer: { description: 'Optional structured or scalar final answer value.' },
         finish_reason: { type: 'string', description: 'Optional provider finish reason (e.g., STOP, MAX_TOKENS).' },
+        stop_reason: { type: 'string' },
+        truncated_tool_calls: { description: 'Boolean or array indicating truncated tool calls.' },
         expect_non_empty_answer: { type: 'boolean', description: 'Flag empty/null/NaN/[]/{} bailouts as output defects.' },
+        is_policy_abstention: { type: 'boolean' },
+        enable_output_defect_gate: { type: 'boolean' },
+        max_defect_retries: { type: 'integer' },
+        sql_state_invariants: { type: 'array', items: { type: 'object' } },
         tool_calls: { type: 'array', items: { type: 'object' } },
         pending_diffs_count: { type: 'integer' },
         mutated_files_count: { type: 'integer' },
@@ -302,10 +352,26 @@ export async function startGroundedMcpServer({
     { connect, strictTools: true }
   );
 
+  const originalClose = typeof mcp?.close === 'function' ? mcp.close.bind(mcp) : null;
+  const close = () => {
+    if (originalClose) {
+      return Promise.resolve()
+        .then(() => originalClose())
+        .finally(() => harness.close());
+    }
+    return harness.close();
+  };
+
+  if (connect && mcp && typeof mcp === 'object') {
+    mcp.harness = harness;
+    mcp.close = close;
+    return mcp;
+  }
+
   return {
     ...mcp,
     harness,
-    close: () => harness.close()
+    close
   };
 }
 
