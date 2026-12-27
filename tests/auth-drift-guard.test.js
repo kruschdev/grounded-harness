@@ -355,5 +355,13 @@ describe('Early Scope & Authorization Drift + DART Boundary Guard (INV-GH-12)', 
     assert.equal(batchAudit.data.counts.dartRepairsCount, 2);
     assert.equal(batchAudit.data.counts.dartHoldsCount, 1);
     assert.equal(batchAudit.data.counts.authDriftHoldsCount, 1);
+
+    // String-literal '--' must not strip trailing LIMIT clause
+    const literalCommentSql = evaluateAuthorizationDrift({
+      toolName: 'query_sql',
+      args: { sql: "SELECT * FROM users WHERE note = 'a--b' LIMIT 5" },
+      goal: 'Query one user record for customer support'
+    });
+    assert.equal(literalCommentSql.decision, 'ALLOW');
   });
 });

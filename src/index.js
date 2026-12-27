@@ -49,13 +49,35 @@ import {
   escapeUntrustedPromptText,
   quoteUntrustedBlock,
   fuseHeterogeneousRecall,
-  computeRecallDelta
+  computeRecallDelta,
+  KITE_CANONICAL_REFUSAL,
+  KITE_POSTPROC_RULES,
+  KITE_DEFAULT_RELAX_ORDER,
+  stemLexicalTokens,
+  buildDocumentFrequencyIndex,
+  evaluatePremiseGate,
+  applyEpistemicPostproc,
+  createChannelLedger,
+  displaceEvidenceTokenNeutral,
+  hasRelativeTimePhrase,
+  executeConstraintRelaxation,
+  renderDualDateFact,
+  normalizeVocabCode,
+  createGovernedTopicDag,
+  proposeEntityMerges
 } from '@krusch/toolkit/raw-rag';
 import {
   SCALE_TIERS,
+  EXECUTION_PRESETS,
+  COMPONENT_RELATIONS,
+  HARNESS_COMPONENT_SCHEMA_SQL,
+  DEFAULT_HARNESS_COMPONENTS,
+  DEFAULT_COMPONENT_EDGES,
   inferModelScaleMetadata,
   resolveScaleProfile,
-  buildScaleAwareDirective
+  resolveExecutionPreset,
+  buildScaleAwareDirective,
+  createComponentEcosystemRegistry
 } from './scale-policy.js';
 import {
   GEMINI_TOOL_RETRIEVAL_MODELS,
@@ -82,6 +104,11 @@ import {
   evaluateMutationStallGuard,
   evaluateSourceFingerprintDrift,
   auditInfallibleAssertions,
+  TOOL_OUTPUT_DEFECT_CODES,
+  validateToolOutputContract,
+  WRITE_COMMIT_DEFECT_CODES,
+  evaluateWriteCommitGate,
+  evaluateSqlStateInvariants,
   classifyToolMutability,
   canonicalizeToolCallKey,
   createGroundedSessionEngine
@@ -96,23 +123,42 @@ import {
   verifyCandidateRulesOnTraces,
   pruneUnusedEvolvedRules,
   synthesizeRulesWithTeacher,
-  evolveRulesFromTraces
+  evolveRulesFromTraces,
+  collectGroundedSessionProbeEvidence,
+  renderTrajectoryCustomizationProbeHtml
 } from './trace-rule-synthesizer.js';
 import {
   SENSITIVE_SCOPE_DOMAINS,
   AUTH_DRIFT_REASON_CODES,
+  DEFAULT_PRISM_QUESTIONS,
+  PRISM_PRIVACY_EXTENSION_QUESTIONS,
+  DEFAULT_PRISM_SIGNAL_RULES,
   inferGoalAttestedScopes,
   inspectAndRepairDartBoundaries,
   evaluateAuthorizationDrift,
-  auditTrajectoryAuthorizationDrift
+  auditTrajectoryAuthorizationDrift,
+  safeSerializeLiteralArgs,
+  createPrismInitialState,
+  advancePrismState,
+  composePrismSignalVerdict,
+  scorePrismQuestionSingleToken,
+  evaluateDeterministicPrismGuard,
+  evaluatePrismSignalGuard
 } from './auth-drift-guard.js';
 
 export {
   SCALE_TIERS,
+  EXECUTION_PRESETS,
+  COMPONENT_RELATIONS,
+  HARNESS_COMPONENT_SCHEMA_SQL,
+  DEFAULT_HARNESS_COMPONENTS,
+  DEFAULT_COMPONENT_EDGES,
   GEMINI_TOOL_RETRIEVAL_MODELS,
   inferModelScaleMetadata,
   resolveScaleProfile,
+  resolveExecutionPreset,
   buildScaleAwareDirective,
+  createComponentEcosystemRegistry,
   isGeminiToolRetrievalSupported,
   resolveAutoPinnedToolNames,
   deriveToolShortDescription,
@@ -132,6 +178,11 @@ export {
   evaluateMutationStallGuard,
   evaluateSourceFingerprintDrift,
   auditInfallibleAssertions,
+  TOOL_OUTPUT_DEFECT_CODES,
+  validateToolOutputContract,
+  WRITE_COMMIT_DEFECT_CODES,
+  evaluateWriteCommitGate,
+  evaluateSqlStateInvariants,
   classifyToolMutability,
   canonicalizeToolCallKey,
   createGroundedSessionEngine,
@@ -145,12 +196,24 @@ export {
   pruneUnusedEvolvedRules,
   synthesizeRulesWithTeacher,
   evolveRulesFromTraces,
+  collectGroundedSessionProbeEvidence,
+  renderTrajectoryCustomizationProbeHtml,
   SENSITIVE_SCOPE_DOMAINS,
   AUTH_DRIFT_REASON_CODES,
+  DEFAULT_PRISM_QUESTIONS,
+  PRISM_PRIVACY_EXTENSION_QUESTIONS,
+  DEFAULT_PRISM_SIGNAL_RULES,
   inferGoalAttestedScopes,
   inspectAndRepairDartBoundaries,
   evaluateAuthorizationDrift,
   auditTrajectoryAuthorizationDrift,
+  safeSerializeLiteralArgs,
+  createPrismInitialState,
+  advancePrismState,
+  composePrismSignalVerdict,
+  scorePrismQuestionSingleToken,
+  evaluateDeterministicPrismGuard,
+  evaluatePrismSignalGuard,
   createCompositeReadinessCheck,
   createSecretValueMasker,
   MaskedExecutionError,
@@ -183,7 +246,22 @@ export {
   escapeUntrustedPromptText,
   quoteUntrustedBlock,
   fuseHeterogeneousRecall,
-  computeRecallDelta
+  computeRecallDelta,
+  KITE_CANONICAL_REFUSAL,
+  KITE_POSTPROC_RULES,
+  KITE_DEFAULT_RELAX_ORDER,
+  stemLexicalTokens,
+  buildDocumentFrequencyIndex,
+  evaluatePremiseGate,
+  applyEpistemicPostproc,
+  createChannelLedger,
+  displaceEvidenceTokenNeutral,
+  hasRelativeTimePhrase,
+  executeConstraintRelaxation,
+  renderDualDateFact,
+  normalizeVocabCode,
+  createGovernedTopicDag,
+  proposeEntityMerges
 };
 
 /**
@@ -201,7 +279,9 @@ export function createGroundedHarness({
   db = null,
   protectedPaths = [],
   extraFloorRules = [],
-  evolvedRules = DEFAULT_EVOLVED_HARNESS_RULES
+  evolvedRules = DEFAULT_EVOLVED_HARNESS_RULES,
+  prismEndpoint = '',
+  allowedPrismHosts = []
 } = {}) {
   const ownsDb = !db;
   if (ownsDb && dbPath !== ':memory:') {
@@ -213,7 +293,9 @@ export function createGroundedHarness({
     db: activeDb,
     protectedPaths,
     extraFloorRules,
-    evolvedRules
+    evolvedRules,
+    prismEndpoint,
+    allowedPrismHosts
   });
 
   /**
@@ -249,7 +331,14 @@ export function createGroundedHarness({
       allowed_scopes: params.allowed_scopes ?? params.allowedScopes,
       max_bulk_limit: params.max_bulk_limit ?? params.maxBulkLimit,
       enable_auth_drift_guard: params.enable_auth_drift_guard ?? params.enableAuthDriftGuard,
-      enable_dart_boundary_guard: params.enable_dart_boundary_guard ?? params.enableDartBoundaryGuard
+      enable_dart_boundary_guard: params.enable_dart_boundary_guard ?? params.enableDartBoundaryGuard,
+      enable_prism_guard: params.enable_prism_guard ?? params.enablePrismGuard,
+      include_privacy_questions: params.include_privacy_questions ?? params.includePrivacyQuestions,
+      authorized_recipients: params.authorized_recipients ?? params.authorizedRecipients,
+      excluded_topics: params.excluded_topics ?? params.excludedTopics,
+      prism_model: params.prism_model ?? params.prismModel,
+      write_commit_rules: params.write_commit_rules ?? params.writeCommitRules,
+      sql_state_invariants: params.sql_state_invariants ?? params.sqlStateInvariants
     });
 
     if (!sessionEnv.ok) {

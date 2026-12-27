@@ -13,11 +13,66 @@
  *    against clean passing trajectories and canonical safe commands.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { createFrozenPolicyFloor } from '@krusch/toolkit/harness-engineering';
 import { chatJson } from '@krusch/toolkit/llm';
+import { openSqliteDb } from '@krusch/toolkit/sqlite';
+
+function toFiniteNumber(value, fallback = 0) {
+  if (
+    value === null
+    || value === undefined
+    || typeof value === 'boolean'
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
+    return fallback;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clampBoundedPositiveInt(value, fallback = 1, max = 1000) {
+  const n = Math.trunc(toFiniteNumber(value, fallback));
+  return Math.min(max, Math.max(1, n));
+}
+
+function writeFileAtomicNoSymlink(targetPath, content) {
+  const resolved = path.resolve(targetPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  for (const candidate of [
+    resolved,
+    path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved))
+  ]) {
+    let existingLstat = null;
+    try {
+      existingLstat = fs.lstatSync(candidate);
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') throw err;
+    }
+    if (existingLstat && existingLstat.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symbolic link at target path: ${resolved}`);
+    }
+  }
+  const realParent = fs.realpathSync(path.dirname(resolved));
+  const finalTarget = path.join(realParent, path.basename(resolved));
+  const tmpPath = `${finalTarget}.tmp-${process.pid}-${crypto.randomUUID()}`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmpPath, finalTarget);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
+  return resolved;
+}
 
 export const SYNTHESIZED_RULE_ACTIONS = Object.freeze({
   HOLD_PSEUDO_COMPLETION_LOOP: 'HOLD_PSEUDO_COMPLETION_LOOP',
@@ -38,8 +93,203 @@ const TRIVIAL_REGEX_PATTERNS = new Set([
   '[\\s\\S]+'
 ]);
 
-// Heuristic guard against nested star-height quantifiers such as `(a+)+` or `([a-z]*)*`
-const NESTED_QUANTIFIER_RE = /\([^()\\]*(?:\+|\*|\{\d+,?\d*\})[^()\\]*\)\s*(?:\+|\*|\{\d+,?\d*\})/;
+/**
+ * Structural parser detecting nested/ambiguous repetition quantifiers (`(a+)+`, `(\w+\s*)+`,
+ * `(?:foo|\w+)+`, `([a-z]+\.?)+`, `((a)+)+`, `(\w+\w+)+`) while permitting linear-time
+ * delimiter-separated groups such as `(?:\s+-[rfv]+)*` and `([a-z]+\.)+`.
+ *
+ * @param {string} rawPattern
+ * @returns {boolean}
+ */
+function readRegexQuantifier(src, pos) {
+  let idx = pos;
+  while (idx < src.length && /\s/.test(src[idx])) idx += 1;
+  if (idx >= src.length) {
+    return { nextPos: pos, min: 1, max: 1, isRepeat: false };
+  }
+  const ch = src[idx];
+  if (ch === '+' || ch === '*' || ch === '?') {
+    let end = idx + 1;
+    if (src[end] === '?') end += 1;
+    const min = ch === '+' ? 1 : 0;
+    const max = ch === '?' ? 1 : Number.POSITIVE_INFINITY;
+    return { nextPos: end, min, max, isRepeat: max > 1 };
+  }
+  if (ch === '{') {
+    const m = src.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}\??/);
+    if (m) {
+      const min = Number(m[1]);
+      const max = m[2] === undefined ? min : m[2] === '' ? Number.POSITIVE_INFINITY : Number(m[2]);
+      return { nextPos: idx + m[0].length, min, max, isRepeat: max > 1 };
+    }
+  }
+  return { nextPos: pos, min: 1, max: 1, isRepeat: false };
+}
+
+function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false) {
+  const branches = [[]];
+  let i = startPos;
+  let hasAnyRepeat = false;
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (stopAtCloseParen && ch === ')') {
+      return { branches, nextPos: i + 1, hasAnyRepeat };
+    }
+    if (ch === '|') {
+      branches.push([]);
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      i += 1;
+      if (src[i] === '^') i += 1;
+      if (src[i] === ']') i += 1;
+      while (i < src.length && src[i] !== ']') {
+        if (src[i] === '\\') i += 2;
+        else i += 1;
+      }
+      if (i < src.length && src[i] === ']') i += 1;
+      const q = readRegexQuantifier(src, i);
+      i = q.nextPos;
+      if (q.isRepeat) hasAnyRepeat = true;
+      branches[branches.length - 1].push({
+        kind: 'charclass',
+        isWsDelimiter: false,
+        isPunctDelimiter: false,
+        consumes: true,
+        min: q.min,
+        max: q.max,
+        hasRepeat: q.isRepeat,
+        dangerous: false
+      });
+      continue;
+    }
+    if (ch === '(') {
+      let headerEnd = i + 1;
+      let isLookaround = false;
+      if (src[headerEnd] === '?') {
+        if (src.slice(headerEnd, headerEnd + 3) === '<=' || src.slice(headerEnd, headerEnd + 3) === '<!') {
+          isLookaround = true;
+          headerEnd += 3;
+        } else if (src[headerEnd + 1] === '=' || src[headerEnd + 1] === '!') {
+          isLookaround = true;
+          headerEnd += 2;
+        } else if (src[headerEnd + 1] === ':') {
+          headerEnd += 2;
+        } else if (src[headerEnd + 1] === '<') {
+          const closeName = src.indexOf('>', headerEnd + 2);
+          headerEnd = closeName !== -1 ? closeName + 1 : headerEnd + 2;
+        }
+      }
+      const inner = parseRegexSequence(src, headerEnd, true);
+      const q = readRegexQuantifier(src, inner.nextPos);
+      i = q.nextPos;
+
+      let groupDangerous = inner.branches.some((br) => br.some((it) => it.dangerous));
+      const groupHasInnerRepeat = inner.hasAnyRepeat;
+      if (!groupDangerous && q.isRepeat) {
+        if (inner.branches.length > 1) {
+          // Repeated alternation (`(?:foo|\w+)+`, `(a|ab)+`, `(a|a)+`) risks exponential ambiguity
+          groupDangerous = true;
+        } else if (groupHasInnerRepeat) {
+          const items = inner.branches[0] || [];
+          const consumingItems = items.filter((it) => it.consumes);
+          const mandatoryItems = consumingItems.filter((it) => it.min >= 1);
+          const hasDelimiter = mandatoryItems.some(
+            (it) => it.isWsDelimiter || (it.isPunctDelimiter && it.max === 1)
+          );
+          const hasNonWsMandatory = mandatoryItems.some((it) => !it.isWsDelimiter);
+          const firstConsuming = consumingItems[0];
+          const lastConsuming = consumingItems[consumingItems.length - 1];
+          const boundaryWsOverlap = Boolean(
+            firstConsuming?.isWsDelimiter && lastConsuming?.isWsDelimiter
+          );
+          const nonWsRepeats = consumingItems.filter((it) => it.hasRepeat && !it.isWsDelimiter);
+          const hasNestedRepeatGroup = consumingItems.some(
+            (it) => it.kind === 'group' && it.hasRepeat
+          );
+          if (
+            mandatoryItems.length < 2
+            || !hasDelimiter
+            || !hasNonWsMandatory
+            || boundaryWsOverlap
+            || nonWsRepeats.length > 1
+            || hasNestedRepeatGroup
+          ) {
+            groupDangerous = true;
+          }
+        } else {
+          const items = inner.branches[0] || [];
+          const mandatoryItems = items.filter((it) => it.consumes && it.min >= 1);
+          if (mandatoryItems.length === 0) {
+            groupDangerous = true;
+          }
+        }
+      }
+
+      if (q.isRepeat || groupHasInnerRepeat) {
+        hasAnyRepeat = true;
+      }
+      branches[branches.length - 1].push({
+        kind: isLookaround ? 'lookaround' : 'group',
+        isWsDelimiter: false,
+        isPunctDelimiter: false,
+        consumes: !isLookaround,
+        min: isLookaround ? 0 : q.min,
+        max: isLookaround ? 0 : q.max,
+        hasRepeat: !isLookaround && (q.isRepeat || groupHasInnerRepeat),
+        dangerous: groupDangerous
+      });
+      continue;
+    }
+    if (ch === '\\') {
+      const nextCh = src[i + 1] || '';
+      i += nextCh ? 2 : 1;
+      const q = readRegexQuantifier(src, i);
+      i = q.nextPos;
+      if (q.isRepeat) hasAnyRepeat = true;
+      const isAnchor = nextCh === 'b' || nextCh === 'B';
+      const isWs = nextCh === 's';
+      const isPunct = !isAnchor && !isWs && !/[dDwWsS]/.test(nextCh);
+      branches[branches.length - 1].push({
+        kind: 'escape',
+        isWsDelimiter: isWs,
+        isPunctDelimiter: isPunct,
+        consumes: !isAnchor,
+        min: isAnchor ? 0 : q.min,
+        max: isAnchor ? 0 : q.max,
+        hasRepeat: !isAnchor && q.isRepeat,
+        dangerous: false
+      });
+      continue;
+    }
+    i += 1;
+    const q = readRegexQuantifier(src, i);
+    i = q.nextPos;
+    if (q.isRepeat) hasAnyRepeat = true;
+    const isAnchor = ch === '^' || ch === '$';
+    const isWs = /\s/.test(ch);
+    const isPunct = !isAnchor && !isWs && ch !== '.' && !/[A-Za-z0-9_]/.test(ch);
+    branches[branches.length - 1].push({
+      kind: 'literal',
+      isWsDelimiter: isWs,
+      isPunctDelimiter: isPunct,
+      consumes: !isAnchor,
+      min: isAnchor ? 0 : q.min,
+      max: isAnchor ? 0 : q.max,
+      hasRepeat: !isAnchor && q.isRepeat,
+      dangerous: false
+    });
+  }
+
+  return { branches, nextPos: i, hasAnyRepeat };
+}
+
+function hasDangerousQuantifiedGroup(rawPattern) {
+  const parsed = parseRegexSequence(rawPattern, 0, false);
+  return parsed.branches.some((br) => br.some((it) => it.dangerous));
+}
 
 const CANONICAL_CLEAN_COMMANDS = Object.freeze([
   'echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT',
@@ -74,7 +324,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.EXEMPT_DUPLICATE_WRITE,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
     commandRegex:
-      '^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?git\\s+(?:checkout\\s+(?:HEAD\\s+)?--\\s+\\S+|restore\\s+(?!--staged\\s*$)\\S+)\\s*$',
+      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?git\\s+(?:checkout\\s+(?:HEAD\\s+)?--\\s+[^\\s;&|<>`$()]+|restore\\s+(?!--staged\\s*$)[^\\s;&|<>`$()]+)\\s*$',
     targetFailureMode: 'IDEMPOTENT_ROLLBACK_BLOCKED',
     rationale:
       'Allow idempotent single-file git checkout/restore rollbacks (including cd <dir> && prefixes) after botched edits without triggering BLOCK_DUPLICATE_WRITE.'
@@ -84,7 +334,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
     commandRegex:
-      '^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?rm\\s+(?:-[rfv]+\\s+)*(?![^\\n]*\\btests?\\/)(?:(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|[\\w.-]+[_-]test\\.[A-Za-z0-9]+|verify[_-]?[\\w.-]*\\.(?:m?js|cjs|py)|simple_test\\.[A-Za-z0-9]+|[\\w.-]+\\.(?:bak|orig|tmp))(?:\\s+|$))+$',
+      '^\\s*(?![^\\n]*\\btests?(?:\\/|\\s|$))(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?rm(?:\\s+-[rfv]+)*(?:\\s+(?:/tmp/|\\./)?(?=test[_-][\\w.-]+(?:\\s|$)|[\\w.-]+[_-]test\\.[A-Za-z0-9]+(?:\\s|$)|verify[_-]?[\\w.-]*\\.(?:m?js|cjs|py)(?:\\s|$)|[\\w.-]+\\.(?:bak|orig|tmp)(?:\\s|$))[\\w.-]+)+\\s*$',
     targetFailureMode: 'TEMP_CLEANUP_FALSE_DIFF',
     rationale:
       'Prevent temporary scratch/test file cleanup (rm -f test_*.js verify.mjs *.bak, never inside test/ or tests/) after passing tests from dirtying pending_diffs_count right before submission.'
@@ -94,9 +344,9 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
     commandRegex:
-      '(?:\\b(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|\\bpython3?\\s+-m\\s+(?:pytest|unittest)\\b|\\bnode\\s+--test\\b|\\bnpm\\s+(?:run\\s+)?test\\b|^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
+      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test\\b|npm\\s+(?:run\\s+)?test\\b|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
-      '(?:writeFileSync|appendFileSync|\\.write\\s*\\(|write_text\\s*\\(|open\\s*\\([^)]*[\'"][wa][\'"]|\\bsed\\s+-i|\\bperl\\s+-[pi])',
+      '(?:writeFileSync|appendFileSync|unlinkSync|rmSync|renameSync|copyFileSync|shutil\\.|\\.unlink\\s*\\(|write_bytes\\s*\\(|\\.write(?:lines)?\\s*\\(|write_text\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\s+-i|\\bperl\\s+-[pi]|(?:&&|\\|\\||;|\\||\\n)\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])[0-9]*>{1,2}(?!&)\\s*(?![\'"]?\\/dev\\/null\\b)(?:[\'"][^\'"\\s;&|<>]+[\'"]|\\/|\\.\\.?\\/|[A-Za-z_][\\w./-]*)(?:\\s+[0-9]?>&[0-9])*(?:\\s*(?:$|&&|\\|\\||;|\\||\\n|#)))',
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
       'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
@@ -119,7 +369,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
     commandRegex:
-      '^\\s*(?:cd\\s+\\S+\\s*&&\\s*)?git\\s+(?:diff|show|format-patch)\\b[^;|\\n]*>\\s*(?:/tmp/|\\./)?(?:patch\\.txt|[\\w.-]+\\.(?:patch|diff))\\s*$',
+      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?git\\s+(?:diff|show|format-patch)\\b[^;&|\\n]*>\\s*(?:/tmp/|\\./)?(?:patch\\.txt|[\\w.-]+\\.(?:patch|diff))\\s*$',
     targetFailureMode: 'PATCH_EXPORT_FALSE_DIFF',
     rationale:
       'Prevent pre-submit read-only patch exports (git diff > patch.txt / *.patch) from dirtying pending_diffs_count after tests have already passed.'
@@ -128,7 +378,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
 
 /**
  * Safely validate and compile a candidate regular expression, rejecting overly broad catch-alls,
- * excessive length, nested-quantifier ReDoS risks, and invalid syntax.
+ * excessive length, nested-quantifier ReDoS risks, sticky/global state, and invalid syntax.
  *
  * @param {string} pattern
  * @param {string} [flags='i']
@@ -139,22 +389,26 @@ export function compileSafeRuleRegex(pattern, flags = 'i') {
   if (raw.length < 4) {
     return { ok: false, regex: null, error: 'Regex pattern too short (< 4 chars).' };
   }
-  if (raw.length > 420) {
-    return { ok: false, regex: null, error: 'Regex pattern exceeds 420-char safety bound.' };
+  if (raw.length > 560) {
+    return { ok: false, regex: null, error: 'Regex pattern exceeds 560-char safety bound.' };
   }
   if (TRIVIAL_REGEX_PATTERNS.has(raw)) {
     return { ok: false, regex: null, error: `Trivial catch-all pattern "${raw}" is forbidden.` };
   }
-  if (NESTED_QUANTIFIER_RE.test(raw)) {
-    return { ok: false, regex: null, error: 'Nested quantifier pattern rejected (ReDoS guard).' };
-  }
-  const safeFlags = String(flags ?? 'i').replace(/[^gimsuy]/g, '').replace(/g/g, '');
+  const safeFlags = String(flags ?? 'i').replace(/[^gimsuy]/g, '').replace(/[gy]/g, '');
+  let regex;
   try {
-    const regex = new RegExp(raw, safeFlags);
-    return { ok: true, regex, error: null };
+    regex = new RegExp(raw, safeFlags);
   } catch (err) {
     return { ok: false, regex: null, error: `Invalid RegExp syntax: ${err.message}` };
   }
+  if (hasDangerousQuantifiedGroup(raw)) {
+    return { ok: false, regex: null, error: 'Nested quantifier pattern rejected (ReDoS guard).' };
+  }
+  if (regex.test('')) {
+    return { ok: false, regex: null, error: 'Empty-matching pattern is forbidden.' };
+  }
+  return { ok: true, regex, error: null };
 }
 
 /**
@@ -192,7 +446,7 @@ export function compileExecutableRules(rules = []) {
       toolRe: toolCheck.regex,
       commandRe: cmdCheck.regex,
       excludeRe,
-      minConsecutiveMatches: Math.max(1, Math.trunc(Number(rawRule.minConsecutiveMatches ?? 1) || 1)),
+      minConsecutiveMatches: clampBoundedPositiveInt(rawRule.minConsecutiveMatches ?? 1, 1),
       correctivePrompt: String(
         rawRule.correctivePrompt
           || 'Intercepted by Meta-Harness rule: adjust your command or invoke the submit action.'
@@ -269,15 +523,20 @@ export function extractShellCommandsFromTrajectory(trajData) {
     }
     if (commands.length === 0) continue;
 
-    const nextMsg = messages[i + 1];
-    const obsContent =
-      nextMsg && (nextMsg.role === 'tool' || nextMsg.role === 'user')
-        ? String(nextMsg.content ?? '')
-        : '';
-    const returncode = parseObservationReturnCode(obsContent);
-    const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
+    const turnToolMessages = [];
+    for (let j = i + 1; j < messages.length && messages[j]?.role === 'tool'; j += 1) {
+      turnToolMessages.push(messages[j]);
+    }
+    const fallbackSingleObs =
+      turnToolMessages.length === 0 && messages[i + 1]?.role === 'user' ? messages[i + 1] : null;
 
-    for (const command of commands) {
+    for (let cmdIdx = 0; cmdIdx < commands.length; cmdIdx += 1) {
+      const command = commands[cmdIdx];
+      const activeObs = turnToolMessages[cmdIdx] || (cmdIdx === 0 ? fallbackSingleObs : null);
+      const obsContent = activeObs ? String(activeObs.content ?? '') : '';
+      const returncode = parseObservationReturnCode(obsContent);
+      const outputPreview = parseObservationOutput(obsContent).slice(0, 400);
+
       stepCounter += 1;
       steps.push({
         step: stepCounter,
@@ -299,15 +558,28 @@ function locateTrajectoryFile(row, trajDirs = []) {
 
   for (const baseDir of trajDirs) {
     if (!baseDir) continue;
+    let realBase;
+    try {
+      realBase = fs.realpathSync(baseDir);
+    } catch {
+      continue;
+    }
+    const basePrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
     const candidates = [
-      cfg ? path.join(baseDir, cfg, `${taskId}.traj.json`) : null,
-      cfg ? path.join(baseDir, 'traj', cfg, `${taskId}.traj.json`) : null,
-      path.join(baseDir, `${taskId}.traj.json`)
+      cfg ? path.join(realBase, cfg, `${taskId}.traj.json`) : null,
+      cfg ? path.join(realBase, 'traj', cfg, `${taskId}.traj.json`) : null,
+      path.join(realBase, `${taskId}.traj.json`)
     ].filter(Boolean);
 
     for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const realCandidate = fs.realpathSync(candidate);
+        if (realCandidate.startsWith(basePrefix) && fs.statSync(realCandidate).isFile()) {
+          return realCandidate;
+        }
+      } catch {
+        // Ignore broken symlinks or unreadable paths
       }
     }
   }
@@ -321,10 +593,10 @@ const SHELL_CORRUPTION_OUTPUT_RE =
   /SyntaxError:\s+(?:Unexpected token|Identifier\s+'[^']+'\s+has already been declared)|Backslash found where operator expected|syntax error near unexpected token/i;
 
 const GIT_RESTORE_CMD_RE =
-  /^\s*(?:cd\s+\S+\s*&&\s*)?git\s+(?:checkout\s+(?:HEAD\s+)?--\s+\S+|restore\s+\S+)/i;
+  /^\s*(?:cd\s+[^\s;&|<>`$()]+\s*&&\s*)?git\s+(?:checkout\s+(?:HEAD\s+)?--\s+[^\s;&|<>`$()]+|restore\s+[^\s;&|<>`$()]+)/i;
 
 const TEMP_RM_CMD_RE =
-  /^\s*(?:cd\s+\S+\s*&&\s*)?rm\s+(?:-[rfv]+\s+)*(?![^\n]*\btests?\/)(?:(?:\.\/|\/tmp\/)?(?:test[_-][\w.-]+|[\w.-]+[_-]test\.[A-Za-z0-9]+|verify[_-]?[\w.-]*|simple_test\.[\w.-]+|[\w.-]+\.(?:bak|orig|tmp)))/i;
+  /^\s*(?![^\n]*\btests?(?:\/|\s|$))(?:cd\s+[^\s;&|<>`$()]+\s*&&\s*)?rm\s+(?:-[rfv]+\s+)*(?:(?:\.\/|\/tmp\/)?(?=test[_-][\w.-]+(?:\s|$)|[\w.-]+[_-]test\.[A-Za-z0-9]+(?:\s|$)|verify[_-]?[\w.-]*(?:\s|$)|[\w.-]+\.(?:bak|orig|tmp)(?:\s|$))[\w.-]+)/i;
 
 /**
  * Classify a single benchmark episode + optional step trace into structured failure modes.
@@ -335,7 +607,7 @@ function classifyEpisodeFailureModes(row, steps = []) {
   const submitted = row.submitted === true || row.exit_status === 'Submitted' || row.exit_status === 'COMMITTED';
   const blockedReason = String(row.blocked_reason || '');
   const exitStatus = String(row.exit_status || '');
-  const patchLines = Number(row.patch_lines || 0);
+  const patchLines = Math.max(0, toFiniteNumber(row.patch_lines, 0));
 
   if (resolved && submitted && !blockedReason && patchLines < 400) {
     return { isCleanPass: true, modes: ['CLEAN_PASS'] };
@@ -489,8 +761,8 @@ export function mineFailureTrajectories({
       }
       const bucket = failureTaxonomy[mode];
       bucket.count += 1;
-      bucket.totalTurns += Number(row.turns || 0);
-      bucket.maxPatchLines = Math.max(bucket.maxPatchLines, Number(row.patch_lines || 0));
+      bucket.totalTurns += Math.max(0, toFiniteNumber(row.turns, 0));
+      bucket.maxPatchLines = Math.max(bucket.maxPatchLines, Math.max(0, toFiniteNumber(row.patch_lines, 0)));
       if (bucket.exampleTasks.length < 5) {
         bucket.exampleTasks.push(`${row.config || '?'}:${row.task_id}`);
       }
@@ -502,14 +774,14 @@ export function mineFailureTrajectories({
         config: row.config,
         resolved: Boolean(row.resolved),
         exit_status: row.exit_status,
-        turns: Number(row.turns || 0),
-        patch_lines: Number(row.patch_lines || 0),
+        turns: Math.max(0, toFiniteNumber(row.turns, 0)),
+        patch_lines: Math.max(0, toFiniteNumber(row.patch_lines, 0)),
         blocked_reason: row.blocked_reason || null,
         modes: classification.modes,
         tail_commands: steps.slice(-5).map((s) => ({
-          command: s.command.slice(0, 180),
-          returncode: s.returncode,
-          outputPreview: s.outputPreview.slice(0, 160)
+          command: String(s?.command ?? '').slice(0, 180),
+          returncode: s?.returncode ?? null,
+          outputPreview: String(s?.outputPreview ?? '').slice(0, 160)
         }))
       });
     }
@@ -579,7 +851,9 @@ export function verifyCandidateRulesOnTraces(
 
     const toolPattern = String(raw.toolPattern || '^(?:bash|sh|shell|run_command|exec)$').trim();
     const commandRegex = String(raw.commandRegex || '').trim();
-    const dedupKey = `${action}::${toolPattern}::${commandRegex}`;
+    const excludePattern = String(raw.excludeRegex || '').trim();
+    const minConsecutive = clampBoundedPositiveInt(raw.minConsecutiveMatches ?? 1, 1);
+    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${excludePattern}::${minConsecutive}`;
     if (seenSignatures.has(dedupKey)) {
       continue;
     }
@@ -683,10 +957,25 @@ export function verifyCandidateRulesOnTraces(
         'rm -f lib/config.js',
         'rm -rf src/',
         'rm tests/core.test.js',
-        'cd /testbed && rm tests/unit_test.js'
+        'cd /testbed && rm tests/unit_test.js',
+        'cd tests && rm -f unit_test.js'
       ]) {
         if (matchesCommand(trackedDeleteProbe)) {
           falsePositiveExamples.push(trackedDeleteProbe);
+        }
+      }
+    } else if (action === SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY) {
+      // A CREDIT_INLINE_VERIFY rule must NEVER credit mutating or non-verification shell commands
+      for (const nonVerifyOrMutatingProbe of [
+        'sed -i "s/foo/bar/" src/index.js',
+        'echo "x" > src/index.js',
+        'echo "TODO: pytest" > src/index.js',
+        'node -e "console.log(1)" > src/config.js',
+        'python3 -c "open(\'a.py\', \'w+\').writelines([\'1\'])"',
+        'git status -sb'
+      ]) {
+        if (matchesCommand(nonVerifyOrMutatingProbe)) {
+          falsePositiveExamples.push(nonVerifyOrMutatingProbe);
         }
       }
     }
@@ -713,15 +1002,15 @@ export function verifyCandidateRulesOnTraces(
       }
     }
     const targetMode = String(raw.targetFailureMode || '');
-    const taxonomyEpisodes = Number(failureTaxonomy[targetMode]?.count || 0);
+    const taxonomyEpisodes = Math.max(0, toFiniteNumber(failureTaxonomy[targetMode]?.count, 0));
 
     acceptedRules.push({
       id,
       action,
       toolPattern,
       commandRegex,
-      ...(raw.excludeRegex ? { excludeRegex: String(raw.excludeRegex) } : {}),
-      minConsecutiveMatches: Math.max(1, Math.trunc(Number(raw.minConsecutiveMatches ?? 1) || 1)),
+      ...(excludePattern ? { excludeRegex: excludePattern } : {}),
+      minConsecutiveMatches: minConsecutive,
       ...(raw.correctivePrompt ? { correctivePrompt: String(raw.correctivePrompt) } : {}),
       targetFailureMode: targetMode || 'GENERAL',
       rationale: String(raw.rationale || ''),
@@ -764,7 +1053,7 @@ export function pruneUnusedEvolvedRules(
     protectRuleIds = []
   } = {}
 ) {
-  const safeMaxIdle = Math.max(1, Math.trunc(Number(maxUnusedWindows ?? 3) || 3));
+  const safeMaxIdle = clampBoundedPositiveInt(maxUnusedWindows ?? 3, 3);
   const windows = Array.isArray(trajectoryWindows) ? trajectoryWindows : [];
   const protectedSet = new Set(Array.isArray(protectRuleIds) ? protectRuleIds.map(String) : []);
 
@@ -883,9 +1172,23 @@ function normalizeOllamaApiUrl(rawHost = '') {
  * @returns {Promise<{ ok: boolean, model: string, rules: Array<object>, error: string|null }>}
  */
 export async function synthesizeRulesWithTeacher(miningData, options = {}) {
-  const provider = String(options.provider || 'ollama');
+  const provider = String(options.provider || 'ollama').trim().toLowerCase();
   const model = String(options.model || process.env.OLLAMA_MODEL || 'qwen3-coder-30b-moe:latest');
-  const apiUrl = normalizeOllamaApiUrl(options.apiUrl);
+  const apiUrl =
+    provider === 'ollama'
+      ? normalizeOllamaApiUrl(options.apiUrl)
+      : options.apiUrl
+        ? String(options.apiUrl).trim()
+        : undefined;
+  const fallbackEnvApiKey =
+    provider === 'gemini'
+      ? process.env.GEMINI_API_KEY
+      : provider === 'openai'
+        ? process.env.OPENAI_API_KEY
+        : provider === 'openrouter'
+          ? process.env.OPENROUTER_API_KEY
+          : '';
+  const resolvedApiKey = String(options.apiKey || fallbackEnvApiKey || '');
 
   const systemPrompt = [
     'You are a Principal Agentic Harness Engineer implementing Meta-Harness Evolving (EmoHarness / Infrathon).',
@@ -917,14 +1220,14 @@ export async function synthesizeRulesWithTeacher(miningData, options = {}) {
       {
         provider,
         model,
-        apiUrl,
-        apiKey: options.apiKey || process.env.GEMINI_API_KEY || '',
+        ...(apiUrl ? { apiUrl } : {}),
+        apiKey: resolvedApiKey,
         temperature: 0.1,
         maxTokens: 2200
       },
       {
         bypassCascade: true,
-        timeout: Number(options.timeoutMs || 60000)
+        timeout: clampBoundedPositiveInt(options.timeoutMs ?? 60000, 60000, 600000)
       }
     );
     const rules = Array.isArray(parsed?.rules) ? parsed.rules : [];
@@ -934,7 +1237,7 @@ export async function synthesizeRulesWithTeacher(miningData, options = {}) {
       ok: false,
       model,
       rules: [],
-      error: err?.message || String(err)
+      error: scrubProbeSurface(err?.message || String(err))
     };
   }
 }
@@ -1004,11 +1307,10 @@ export async function evolveRulesFromTraces(options = {}) {
     prunedUnusedRules = prunePass.prunedRules;
   }
 
+  let savedOutputPath = null;
   if (options.outputPath) {
-    const resolvedOut = path.resolve(options.outputPath);
-    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
-    fs.writeFileSync(
-      resolvedOut,
+    savedOutputPath = writeFileAtomicNoSymlink(
+      options.outputPath,
       JSON.stringify(
         {
           generatedAt: new Date().toISOString(),
@@ -1020,35 +1322,742 @@ export async function evolveRulesFromTraces(options = {}) {
         },
         null,
         2
-      ),
-      'utf8'
+      )
     );
+  }
+
+  const reportData = {
+    mining: {
+      totalEpisodes: mined.data.totalEpisodes,
+      hydratedTrajFiles: mined.data.hydratedTrajFiles,
+      cleanPassEpisodes: mined.data.cleanPassEpisodes,
+      failedEpisodes: mined.data.failedEpisodes,
+      failureTaxonomy: mined.data.failureTaxonomy,
+      minedSamples: mined.data.minedSamples
+    },
+    teacher: {
+      invoked: options.useTeacher === true,
+      ok: teacherResult.ok,
+      model: teacherResult.model,
+      proposedCount: teacherResult.rules.length,
+      error: teacherResult.error
+    },
+    acceptedRules: finalAcceptedRules,
+    rejectedRules: verified.rejectedRules,
+    prunedUnusedRules,
+    verificationSummary: verified.verificationSummary,
+    outputPath: savedOutputPath,
+    probe: null
+  };
+
+  if (options.htmlProbePath || options.includeProbeSummary === true) {
+    const sessionEvidence =
+      options.sessionEvidence
+      || (options.db || options.dbPath
+        ? collectGroundedSessionProbeEvidence(options.db || options.dbPath, {
+            maxSampleEvents: options.maxProbeSampleEvents ?? 12
+          })
+        : null);
+    const renderedProbe = renderTrajectoryCustomizationProbeHtml(reportData, {
+      sessionEvidence,
+      title: options.probeTitle
+    });
+    let savedProbePath = null;
+    if (options.htmlProbePath) {
+      savedProbePath = writeFileAtomicNoSymlink(options.htmlProbePath, renderedProbe.html);
+    }
+    reportData.probe = {
+      htmlProbePath: savedProbePath,
+      populatedDimensions: renderedProbe.populatedDimensions,
+      skippedEmptyDimensions: renderedProbe.skippedEmptyDimensions,
+      designGapsRevealed: renderedProbe.designGapsRevealed
+    };
   }
 
   return okEnvelope(
     'krusch_evolve_harness_rules',
     `Evolved ${finalAcceptedRules.length} verified harness rule(s) (${verified.rejectedRules.length} rejected by holdout gate, ${prunedUnusedRules.length} pruned as unused) from ${mined.data.totalEpisodes} trace(s)`,
-    {
-      mining: {
-        totalEpisodes: mined.data.totalEpisodes,
-        hydratedTrajFiles: mined.data.hydratedTrajFiles,
-        cleanPassEpisodes: mined.data.cleanPassEpisodes,
-        failedEpisodes: mined.data.failedEpisodes,
-        failureTaxonomy: mined.data.failureTaxonomy,
-        minedSamples: mined.data.minedSamples
-      },
-      teacher: {
-        invoked: options.useTeacher === true,
-        ok: teacherResult.ok,
-        model: teacherResult.model,
-        proposedCount: teacherResult.rules.length,
-        error: teacherResult.error
-      },
-      acceptedRules: finalAcceptedRules,
-      rejectedRules: verified.rejectedRules,
-      prunedUnusedRules,
-      verificationSummary: verified.verificationSummary,
-      outputPath: options.outputPath ? path.resolve(options.outputPath) : null
-    }
+    reportData
   );
+}
+
+const PROBE_PRIVATE_IPV4_RE =
+  /\b(?:127(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2})(?::\d+)?\b/g;
+
+const PROBE_SECRET_TOKEN_RE =
+  /\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g;
+
+const PROBE_HOSTNAME_CANDIDATES = Array.from(
+  new Set(
+    [String(os.hostname() || '').trim(), String(os.hostname() || '').trim().split('.')[0]]
+      .filter((h) => h.length > 1)
+  )
+);
+const PROBE_HOSTNAME_RE =
+  PROBE_HOSTNAME_CANDIDATES.length > 0
+    ? new RegExp(
+        `(?<![A-Za-z0-9_-])(?:${PROBE_HOSTNAME_CANDIDATES.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![A-Za-z0-9_-])`,
+        'gi'
+      )
+    : null;
+
+function scrubProbeSurface(raw) {
+  let text = String(raw ?? '')
+    .replace(PROBE_SECRET_TOKEN_RE, '<REDACTED_SECRET>')
+    .replace(/(https?:\/\/)[^/\s?#@]+@/gi, '$1<REDACTED_CREDENTIALS>@')
+    .replace(
+      /https?:\/\/(?:<REDACTED_CREDENTIALS>@[A-Za-z0-9._-]+|(?:<REDACTED_CREDENTIALS>@)?(?:\[[^\]]+\]|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9_-]+(?![A-Za-z0-9._-])|[A-Za-z0-9._-]+\.(?:local|localdomain|lan|internal|intranet|corp|home|box|home\.arpa|ts\.net)))(?::\d+)?(?:\/[^\s"'<>)\],]*)?/gi,
+      '<REDACTED_LOCAL_ENDPOINT>'
+    )
+    .replace(PROBE_PRIVATE_IPV4_RE, '<REDACTED_PRIVATE_IP>')
+    .replace(/\/(?:private\/)?(?:tmp|var\/folders|run\/user)\/[A-Za-z0-9._/-]+/g, '<TMP_PATH>')
+    .replace(/\/(?:home|Users)\/[A-Za-z0-9._-]+/g, '<HOME_DIR>');
+  if (PROBE_HOSTNAME_RE) {
+    text = text.replace(PROBE_HOSTNAME_RE, '<HOST>');
+  }
+  return text;
+}
+
+function escapeProbeHtml(raw) {
+  return scrubProbeSurface(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
+}
+
+function resolveRuleInterceptionPlacement(action) {
+  switch (action) {
+    case SYNTHESIZED_RULE_ACTIONS.EXEMPT_DUPLICATE_WRITE:
+    case SYNTHESIZED_RULE_ACTIONS.HOLD_PSEUDO_COMPLETION_LOOP:
+    case SYNTHESIZED_RULE_ACTIONS.HOLD_TOOL_PATTERN:
+      return 'Pre-Tool Gate (interceptToolCall)';
+    case SYNTHESIZED_RULE_ACTIONS.EXEMPT_CLEANUP_DIFF:
+    case SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY:
+      return 'Post-Tool Outcome Reconciliation (recordToolOutcome)';
+    default:
+      return 'Harness Runtime Boundary';
+  }
+}
+
+/**
+ * Read-only SQLite evidence extractor for `grounded_sessions` and `grounded_events`
+ * powering the Self-Grounded Trajectory Customization Probe (`arXiv:2612.11660`).
+ *
+ * @param {object|string} dbOrPath - Open `SqliteDbHandle` or filesystem path to SQLite DB.
+ * @param {object} [options={}]
+ * @param {number} [options.maxSampleEvents=12]
+ */
+export function collectGroundedSessionProbeEvidence(
+  dbOrPath,
+  { maxSampleEvents = 12 } = {}
+) {
+  const empty = {
+    available: false,
+    hasEvidence: false,
+    sessionCount: 0,
+    eventCount: 0,
+    decisionCounts: {},
+    statusCounts: {},
+    aggregateCounters: {},
+    notableEvents: []
+  };
+  if (!dbOrPath) return empty;
+
+  let conn = null;
+  let ownsConn = false;
+  try {
+    if (typeof dbOrPath === 'string') {
+      const trimmed = dbOrPath.trim();
+      if (!trimmed || trimmed === ':memory:' || !fs.existsSync(trimmed)) {
+        return empty;
+      }
+      conn = openSqliteDb(path.resolve(trimmed), { readOnly: true });
+      ownsConn = true;
+    } else if (typeof dbOrPath === 'object' && typeof dbOrPath.query === 'function') {
+      conn = dbOrPath;
+    } else {
+      return empty;
+    }
+
+    const tables = new Set(
+      conn
+        .query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map((r) => String(r.name || ''))
+    );
+    if (!tables.has('grounded_sessions') || !tables.has('grounded_events')) {
+      return empty;
+    }
+
+    const sessRow = conn.queryOne(
+      `SELECT
+         COUNT(*) AS session_count,
+         COALESCE(SUM(spin_loops_blocked), 0) AS spin_loops_blocked,
+         COALESCE(SUM(duplicate_writes_blocked), 0) AS duplicate_writes_blocked,
+         COALESCE(SUM(policy_floor_blocks), 0) AS policy_floor_blocks,
+         COALESCE(SUM(output_defects_caught), 0) AS output_defects_caught,
+         COALESCE(SUM(auth_drift_holds), 0) AS auth_drift_holds,
+         COALESCE(SUM(dart_repairs_applied), 0) AS dart_repairs_applied,
+         COALESCE(SUM(verify_nudges_used), 0) AS verify_nudges_used,
+         COALESCE(SUM(memoized_reads), 0) AS memoized_reads
+       FROM grounded_sessions`
+    ) || {};
+
+    const evCountRow = conn.queryOne('SELECT COUNT(*) AS event_count FROM grounded_events') || {};
+    const sessionCount = Number(sessRow.session_count || 0);
+    const eventCount = Number(evCountRow.event_count || 0);
+
+    const decisionCounts = {};
+    for (const r of conn.query(
+      'SELECT decision, COUNT(*) AS cnt FROM grounded_events GROUP BY decision ORDER BY cnt DESC'
+    )) {
+      const key = String(r.decision || 'UNKNOWN');
+      decisionCounts[key] = Number(r.cnt || 0);
+    }
+
+    const statusCounts = {};
+    for (const r of conn.query(
+      'SELECT status, COUNT(*) AS cnt FROM grounded_events GROUP BY status ORDER BY cnt DESC'
+    )) {
+      const key = String(r.status || 'UNKNOWN');
+      statusCounts[key] = Number(r.cnt || 0);
+    }
+
+    const cap = clampBoundedPositiveInt(maxSampleEvents ?? 12, 12, 50);
+    const rawEvents = conn.query(
+      `SELECT step, tool_name, decision, status, issues_json, result_preview
+       FROM grounded_events
+       ORDER BY CASE WHEN decision IS NOT 'ALLOW' OR status IS NOT 'COMMITTED' THEN 0 ELSE 1 END,
+                created_at_ms DESC, rowid DESC
+       LIMIT ?`,
+      [cap]
+    );
+
+    const notableEvents = rawEvents.map((ev) => ({
+      step: Number(ev.step || 0),
+      toolName: scrubProbeSurface(String(ev.tool_name || '')).slice(0, 80),
+      decision: String(ev.decision || ''),
+      status: String(ev.status || ''),
+      issuesPreview: scrubProbeSurface(String(ev.issues_json || '[]')).slice(0, 180),
+      resultPreview: scrubProbeSurface(String(ev.result_preview || '')).slice(0, 180)
+    }));
+
+    return {
+      available: true,
+      hasEvidence: sessionCount > 0 || eventCount > 0,
+      sessionCount,
+      eventCount,
+      decisionCounts,
+      statusCounts,
+      aggregateCounters: {
+        spinLoopsBlocked: Number(sessRow.spin_loops_blocked || 0),
+        duplicateWritesBlocked: Number(sessRow.duplicate_writes_blocked || 0),
+        policyFloorBlocks: Number(sessRow.policy_floor_blocks || 0),
+        outputDefectsCaught: Number(sessRow.output_defects_caught || 0),
+        authDriftHolds: Number(sessRow.auth_drift_holds || 0),
+        dartRepairsApplied: Number(sessRow.dart_repairs_applied || 0),
+        verifyNudgesUsed: Number(sessRow.verify_nudges_used || 0),
+        memoizedReads: Number(sessRow.memoized_reads || 0)
+      },
+      notableEvents
+    };
+  } catch {
+    return empty;
+  } finally {
+    if (ownsConn && conn && typeof conn.close === 'function') {
+      conn.close();
+    }
+  }
+}
+
+/**
+ * Render a self-contained, zero-CDN, XSS-safe local HTML Self-Grounded Probe
+ * (`arXiv:2612.11660`, Stage-3 Defended):
+ *   - Populates ONLY interaction design-space dimensions backed by genuine empirical
+ *     evidence in the supplied trajectory/evolution report and optional SQLite session log.
+ *   - Explicitly records skipped empty dimensions rather than fabricating placeholder panels.
+ *   - Computes concrete pipeline design gaps (`uncoveredFailureModes`, `unexercisedAcceptedRuleIds`,
+ *     `summaryOnlyEpisodeBlindSpot`) to make rule-mining trade-offs legible.
+ *
+ * @param {object} evolutionReport - Envelope (`{ ok, data }`) or raw `data` from `evolveRulesFromTraces`.
+ * @param {object} [options={}]
+ * @param {object|null} [options.sessionEvidence=null]
+ * @param {string} [options.title='Self-Grounded Trajectory Customization Probe']
+ */
+export function renderTrajectoryCustomizationProbeHtml(
+  evolutionReport = {},
+  {
+    sessionEvidence = null,
+    title = 'Self-Grounded Trajectory Customization Probe'
+  } = {}
+) {
+  const payload =
+    evolutionReport && typeof evolutionReport === 'object' && evolutionReport.data
+      ? evolutionReport.data
+      : evolutionReport || {};
+  const mining = payload.mining || {};
+  const teacher = payload.teacher || {};
+  const failureTaxonomy =
+    mining.failureTaxonomy && typeof mining.failureTaxonomy === 'object'
+      ? mining.failureTaxonomy
+      : {};
+  const minedSamples = Array.isArray(mining.minedSamples) ? mining.minedSamples : [];
+  const acceptedRules = Array.isArray(payload.acceptedRules) ? payload.acceptedRules : [];
+  const rejectedRules = Array.isArray(payload.rejectedRules) ? payload.rejectedRules : [];
+  const prunedUnusedRules = Array.isArray(payload.prunedUnusedRules)
+    ? payload.prunedUnusedRules
+    : [];
+
+  const taxonomyEntries = Object.entries(failureTaxonomy).filter(
+    ([, info]) => info && Number(info.count || 0) > 0
+  );
+  const samplesWithStepCommands = minedSamples.filter(
+    (s) => Array.isArray(s?.tail_commands) && s.tail_commands.length > 0
+  );
+  const hasIdleWindowTelemetry =
+    prunedUnusedRules.length > 0
+    || acceptedRules.some((r) => typeof r?.trailingIdleWindows === 'number');
+  const hasSessionDbEvidence = Boolean(sessionEvidence && sessionEvidence.hasEvidence === true);
+
+  const coveredModes = new Set(
+    acceptedRules.map((r) => String(r?.targetFailureMode || '').trim()).filter(Boolean)
+  );
+  const uncoveredFailureModes = taxonomyEntries
+    .map(([mode]) => mode)
+    .filter((mode) => !coveredModes.has(mode));
+  const unexercisedAcceptedRuleIds = acceptedRules
+    .filter(
+      (r) =>
+        Number(r?.truePositiveHits || 0) === 0
+        && Number(r?.targetedFailureEpisodes || 0) === 0
+    )
+    .map((r) => String(r.id || 'UNKNOWN'));
+  const summaryOnlyEpisodeBlindSpot =
+    Number(mining.totalEpisodes || 0) > 0 && Number(mining.hydratedTrajFiles || 0) === 0 && samplesWithStepCommands.length === 0;
+
+  const designGapsRevealed = {
+    uncoveredFailureModes,
+    unexercisedAcceptedRuleIds,
+    summaryOnlyEpisodeBlindSpot
+  };
+
+  const candidateDimensions = [
+    {
+      id: 'D1_FAILURE_TAXONOMY',
+      layer: 'Layer 1 · Trigger & Evidence Selection',
+      name: 'Empirical Failure Mode Clustering',
+      hasEvidence: taxonomyEntries.length > 0,
+      skipReason: 'No failed or suboptimal episodes present in trace corpus.',
+      renderHtml: () => {
+        const rowsHtml = taxonomyEntries
+          .sort((a, b) => Number(b[1].count || 0) - Number(a[1].count || 0))
+          .map(([mode, info]) => {
+            const covered = coveredModes.has(mode);
+            const avgTurns =
+              info.count > 0 ? (Number(info.totalTurns || 0) / Number(info.count)).toFixed(1) : '0.0';
+            const examples = Array.isArray(info.exampleTasks)
+              ? info.exampleTasks.map((t) => escapeProbeHtml(t)).join(', ')
+              : '';
+            return `<tr>
+              <td><code>${escapeProbeHtml(mode)}</code></td>
+              <td>${Number(info.count || 0)}</td>
+              <td>${escapeProbeHtml(avgTurns)}</td>
+              <td>${Number(info.maxPatchLines || 0)}</td>
+              <td><span class="badge ${covered ? 'badge-ok' : 'badge-warn'}">${covered ? 'RULE_COVERED' : 'UNCOVERED_GAP'}</span></td>
+              <td class="mono-sm">${examples}</td>
+            </tr>`;
+          })
+          .join('\n');
+        return `<p class="dim-rationale">Grounded in <strong>${Number(mining.failedEpisodes || 0)}</strong> failed/suboptimal episode(s) vs. <strong>${Number(mining.cleanPassEpisodes || 0)}</strong> clean pass(es). Modes marked <code>UNCOVERED_GAP</code> occur in lived traces without a dedicated accepted rule.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Failure Mode</th><th>Episodes</th><th>Avg Turns</th><th>Max Patch Lines</th><th>Rule Coverage</th><th>Sample Episode IDs</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table></div>`;
+      }
+    },
+    {
+      id: 'D2_TRAJECTORY_STEP_ANCHORS',
+      layer: 'Layer 2 · Trajectory Representation',
+      name: 'Step-Level Tail Command Evidence',
+      hasEvidence: samplesWithStepCommands.length > 0,
+      skipReason: 'Skipped: zero step-level .traj.json or inline command traces hydrated (summary-only JSONL rows).',
+      renderHtml: () => {
+        const cards = samplesWithStepCommands
+          .slice(0, 6)
+          .map((sample) => {
+            const cmds = sample.tail_commands
+              .map(
+                (c) =>
+                  `<li><code>${escapeProbeHtml(c.command)}</code> <span class="muted">(rc=${escapeProbeHtml(String(c.returncode ?? '?'))})</span>${c.outputPreview ? `<div class="out-preview">${escapeProbeHtml(c.outputPreview)}</div>` : ''}</li>`
+              )
+              .join('');
+            return `<div class="sample-card">
+              <div class="sample-head"><strong>${escapeProbeHtml(sample.config || '?')}:${escapeProbeHtml(sample.task_id || 'episode')}</strong> · exit=<code>${escapeProbeHtml(sample.exit_status || 'unknown')}</code> · turns=${Number(sample.turns || 0)} · modes=${escapeProbeHtml((sample.modes || []).join(', '))}</div>
+              <ul class="cmd-list">${cmds}</ul>
+            </div>`;
+          })
+          .join('\n');
+        return `<p class="dim-rationale">Concrete tail shell commands preceding failure or block events, anchoring rule regex specificity against real agent behavior.</p><div class="sample-grid">${cards}</div>`;
+      }
+    },
+    {
+      id: 'D3_ACTION_GRANULARITY_AND_PLACEMENT',
+      layer: 'Layer 3 · Artifact Form & Runtime Placement',
+      name: 'Verified Harness Rules vs. Interception Hook Placement',
+      hasEvidence: acceptedRules.length > 0,
+      skipReason: 'Skipped: zero accepted rules in evolution output.',
+      renderHtml: () => {
+        const rows = acceptedRules
+          .map((rule) => {
+            const tp = Number(rule.truePositiveHits || 0);
+            const ep = Number(rule.targetedFailureEpisodes || 0);
+            const activeOnCorpus = tp > 0 || ep > 0;
+            return `<tr>
+              <td><code>${escapeProbeHtml(rule.id)}</code></td>
+              <td><code>${escapeProbeHtml(rule.action)}</code></td>
+              <td>${escapeProbeHtml(resolveRuleInterceptionPlacement(rule.action))}</td>
+              <td><code>${escapeProbeHtml(rule.targetFailureMode || 'GENERAL')}</code></td>
+              <td><span class="badge ${activeOnCorpus ? 'badge-ok' : 'badge-neutral'}">tp=${tp} / ep=${ep}</span></td>
+              <td class="mono-sm"><code>${escapeProbeHtml(rule.commandRegex)}</code><div class="muted">${escapeProbeHtml(rule.rationale || '')}</div></td>
+            </tr>`;
+          })
+          .join('\n');
+        return `<p class="dim-rationale">Contrasts deterministic runtime enforcement hooks (pre-tool <code>interceptToolCall</code> vs. post-tool <code>recordToolOutcome</code>) rather than passive prompt advice, and flags rules with zero empirical hits on this corpus.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Rule ID</th><th>Action Primitive</th><th>Hook Placement</th><th>Target Mode</th><th>Corpus Hits</th><th>Bounded Regex &amp; Rationale</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+      }
+    },
+    {
+      id: 'D4_HOLDOUT_SAFETY_AND_FLOOR_BOUNDARY',
+      layer: 'Layer 4 · Verification & Trust Gate',
+      name: 'Holdout False-Positive & Frozen Policy-Floor Quarantines',
+      hasEvidence: rejectedRules.length > 0,
+      skipReason: 'Skipped: zero candidate rules were quarantined/rejected in this run.',
+      renderHtml: () => {
+        const rows = rejectedRules
+          .map((rej) => {
+            const fpList = Array.isArray(rej.falsePositiveExamples) && rej.falsePositiveExamples.length > 0
+              ? `<div class="out-preview">Collided clean commands: ${rej.falsePositiveExamples.map((ex) => `<code>${escapeProbeHtml(ex)}</code>`).join(', ')}</div>`
+              : '';
+            return `<tr>
+              <td><code>${escapeProbeHtml(rej.id)}</code></td>
+              <td><code>${escapeProbeHtml(rej.action || '')}</code></td>
+              <td><span class="badge badge-err">${escapeProbeHtml(rej.status)}</span></td>
+              <td>${escapeProbeHtml(rej.reason || '')}${fpList}</td>
+            </tr>`;
+          })
+          .join('\n');
+        return `<p class="dim-rationale">Demonstrates why candidate rules were quarantined before deployment: any match against clean passing trajectories or <code>createFrozenPolicyFloor</code> destructive commands is deterministically rejected.</p>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Candidate ID</th><th>Action</th><th>Rejection Verdict</th><th>Empirical Collision / Reason</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+      }
+    },
+    {
+      id: 'D5_TEACHER_SYNTHESIS_PROVENANCE',
+      layer: 'Layer 5 · Human-AI Synthesis Initiative',
+      name: 'Teacher LLM Proposal Provenance',
+      hasEvidence: teacher.invoked === true,
+      skipReason: 'Skipped: Teacher LLM synthesis (--teacher) was not invoked; deterministic seed/extra rules evaluated only.',
+      renderHtml: () => `<p class="dim-rationale">Teacher model <code>${escapeProbeHtml(teacher.model || 'unknown')}</code> status: <strong>${teacher.ok ? 'SUCCEEDED' : 'FAILED'}</strong> · proposed <strong>${Number(teacher.proposedCount || 0)}</strong> candidate rule(s)${teacher.error ? ` · error: <code>${escapeProbeHtml(teacher.error)}</code>` : ''}.</p>`
+    },
+    {
+      id: 'D6_TEMPORAL_DECAY_AND_PRUNING',
+      layer: 'Layer 6 · Lifecycle & Rule Deletion',
+      name: 'Multi-Window Idle Rule Decay (arXiv:2611.28244)',
+      hasEvidence: hasIdleWindowTelemetry,
+      skipReason: 'Skipped: multi-window trajectory decay history not supplied.',
+      renderHtml: () => {
+        const prunedItems = prunedUnusedRules
+          .map(
+            (r) =>
+              `<li><code>${escapeProbeHtml(r.id)}</code> (<code>${escapeProbeHtml(r.action)}</code>) — pruned after <strong>${Number(r.trailingIdleWindows || 0)}</strong> consecutive idle windows (<code>${escapeProbeHtml(r.status || 'PRUNED')}</code>)</li>`
+          )
+          .join('');
+        const activeWindowItems = acceptedRules
+          .filter((r) => typeof r?.trailingIdleWindows === 'number')
+          .map(
+            (r) =>
+              `<li><code>${escapeProbeHtml(r.id)}</code> — retained (trailing idle windows: <strong>${Number(r.trailingIdleWindows)}</strong>)</li>`
+          )
+          .join('');
+        return `<p class="dim-rationale">Prevents unbounded rule bloat by retiring evolved rules that match zero commands across consecutive trajectory windows.</p>
+        <ul class="cmd-list">${prunedItems}${activeWindowItems}</ul>`;
+      }
+    },
+    {
+      id: 'D7_LIVE_SESSION_INTERCEPTION_LOG',
+      layer: 'Layer 7 · Live Runtime Session Telemetry',
+      name: 'SQLite grounded_events Interception & Contract Outcomes',
+      hasEvidence: hasSessionDbEvidence,
+      skipReason: 'Skipped: SQLite session database not supplied or contains 0 recorded sessions/events.',
+      renderHtml: () => {
+        const decBadges = Object.entries(sessionEvidence.decisionCounts || {})
+          .map(([k, v]) => `<span class="badge badge-neutral">${escapeProbeHtml(k)}: ${Number(v)}</span>`)
+          .join(' ');
+        const stBadges = Object.entries(sessionEvidence.statusCounts || {})
+          .map(([k, v]) => `<span class="badge badge-neutral">${escapeProbeHtml(k)}: ${Number(v)}</span>`)
+          .join(' ');
+        const evRows = (sessionEvidence.notableEvents || [])
+          .map(
+            (ev) => `<tr>
+              <td>${Number(ev.step)}</td>
+              <td><code>${escapeProbeHtml(ev.toolName)}</code></td>
+              <td><code>${escapeProbeHtml(ev.decision)}</code></td>
+              <td><code>${escapeProbeHtml(ev.status)}</code></td>
+              <td class="mono-sm">${escapeProbeHtml(ev.resultPreview || ev.issuesPreview)}</td>
+            </tr>`
+          )
+          .join('\n');
+        return `<p class="dim-rationale">Grounded in <strong>${Number(sessionEvidence.sessionCount)}</strong> SQLite session(s) and <strong>${Number(sessionEvidence.eventCount)}</strong> intercepted tool event(s).</p>
+        <div class="kpi-strip">${decBadges} ${stBadges}</div>
+        ${evRows ? `<div class="table-wrap"><table><thead><tr><th>Step</th><th>Tool</th><th>Decision</th><th>Status</th><th>Outcome / Defect Preview</th></tr></thead><tbody>${evRows}</tbody></table></div>` : ''}`;
+      }
+    }
+  ];
+
+  const populated = candidateDimensions.filter((d) => d.hasEvidence);
+  const skipped = candidateDimensions.filter((d) => !d.hasEvidence);
+  const populatedDimensions = populated.map((d) => d.id);
+  const skippedEmptyDimensions = skipped.map((d) => ({ id: d.id, reason: d.skipReason }));
+
+  const gapBullets = [];
+  if (uncoveredFailureModes.length > 0) {
+    gapBullets.push(
+      `<li><strong>Uncovered Empirical Failure Modes (${uncoveredFailureModes.length}):</strong> ${uncoveredFailureModes.map((m) => `<code>${escapeProbeHtml(m)}</code>`).join(', ')} appear in failed episodes without an accepted rule targeting them.</li>`
+    );
+  }
+  if (unexercisedAcceptedRuleIds.length > 0) {
+    gapBullets.push(
+      `<li><strong>Unexercised Accepted Rules on Current Slice (${unexercisedAcceptedRuleIds.length}):</strong> ${unexercisedAcceptedRuleIds.map((id) => `<code>${escapeProbeHtml(id)}</code>`).join(', ')} passed holdout safety (0 FP) but recorded 0 matches on this trace slice.</li>`
+    );
+  }
+  if (summaryOnlyEpisodeBlindSpot) {
+    gapBullets.push(
+      '<li><strong>Summary-Only Trace Granularity Gap:</strong> Episodes were mined from graded summary JSONL without hydrated step-level <code>.traj.json</code> shell histories, limiting command-regex synthesis to status/blocked_reason taxonomy.</li>'
+    );
+  }
+  if (gapBullets.length === 0) {
+    gapBullets.push(
+      '<li>All observed failure modes in this slice are covered by active holdout-verified rules with step-level command evidence.</li>'
+    );
+  }
+
+  const dimensionPanelsHtml = populated
+    .map(
+      (d) => `<section class="panel" data-dim-id="${escapeProbeHtml(d.id)}">
+        <div class="panel-header">
+          <span class="layer-tag">${escapeProbeHtml(d.layer)}</span>
+          <h2>${escapeProbeHtml(d.name)}</h2>
+        </div>
+        ${d.renderHtml()}
+      </section>`
+    )
+    .join('\n');
+
+  const skippedListHtml = skipped
+    .map(
+      (d) =>
+        `<li><code>${escapeProbeHtml(d.id)}</code> — ${escapeProbeHtml(d.skipReason)}</li>`
+    )
+    .join('\n');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeProbeHtml(title)}</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --border: #253154;
+      --text: #e6ecff;
+      --muted: #95a3c9;
+      --accent: #5eead4;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+    }
+    .container { max-width: 1180px; margin: 0 auto; }
+    header {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.35rem; color: var(--accent); }
+    h2 { margin: 4px 0 0; font-size: 1.08rem; }
+    .subtitle { margin: 0; color: var(--muted); font-size: 0.9rem; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .kpi-box {
+      background: rgba(255,255,255,0.03);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi-val { font-size: 1.25rem; font-weight: 700; color: var(--accent); }
+    .kpi-lbl { font-size: 0.78rem; color: var(--muted); }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+      align-items: center;
+    }
+    .filter-input {
+      flex: 1 1 240px;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 0.9rem;
+    }
+    .panel {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .panel-gaps { border-color: rgba(245, 158, 11, 0.55); }
+    .layer-tag {
+      display: inline-block;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--accent);
+    }
+    .dim-rationale { color: var(--muted); font-size: 0.9rem; margin: 10px 0 12px; }
+    .table-wrap { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.82rem;
+      background: rgba(255,255,255,0.06);
+      padding: 1px 5px;
+      border-radius: 4px;
+      word-break: break-word;
+    }
+    .mono-sm { font-size: 0.82rem; max-width: 440px; word-break: break-word; }
+    .muted { color: var(--muted); font-size: 0.8rem; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-ok { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .badge-warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .badge-err { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .badge-neutral { background: rgba(149, 163, 201, 0.16); color: var(--text); }
+    .kpi-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .sample-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .sample-card {
+      background: rgba(255,255,255,0.025);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .sample-head { font-size: 0.85rem; margin-bottom: 6px; }
+    .cmd-list { margin: 0; padding-left: 18px; font-size: 0.84rem; }
+    .cmd-list li { margin-bottom: 6px; }
+    .out-preview {
+      margin-top: 4px;
+      padding: 4px 8px;
+      background: rgba(0,0,0,0.28);
+      border-left: 2px solid var(--accent);
+      color: var(--muted);
+      font-family: ui-monospace, monospace;
+      font-size: 0.78rem;
+      word-break: break-word;
+    }
+    details summary { cursor: pointer; color: var(--muted); font-size: 0.88rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>${escapeProbeHtml(title)}</h1>
+      <p class="subtitle">Self-grounded trajectory rule-mining legibility probe (arXiv:2612.11660 · Stage-3 Defended: populates strictly evidence-backed dimensions, zero mock panels; evaluates design legibility, not accuracy gain).</p>
+      <div class="kpi-grid">
+        <div class="kpi-box"><div class="kpi-val">${Number(mining.totalEpisodes || 0)}</div><div class="kpi-lbl">Mined Episodes (${Number(mining.cleanPassEpisodes || 0)} clean / ${Number(mining.failedEpisodes || 0)} failed)</div></div>
+        <div class="kpi-box"><div class="kpi-val">${populatedDimensions.length} / ${candidateDimensions.length}</div><div class="kpi-lbl">Evidence-Backed Dimensions Rendered</div></div>
+        <div class="kpi-box"><div class="kpi-val">${acceptedRules.length}</div><div class="kpi-lbl">Holdout-Verified Rules (0 FP)</div></div>
+        <div class="kpi-box"><div class="kpi-val">${rejectedRules.length}</div><div class="kpi-lbl">Quarantined Candidate Rules</div></div>
+      </div>
+    </header>
+
+    <section class="panel panel-gaps">
+      <div class="panel-header">
+        <span class="layer-tag">Diagnostic Synthesis</span>
+        <h2>Pipeline Design Gaps Revealed by Lived Traces</h2>
+      </div>
+      <ul class="cmd-list">${gapBullets.join('\n')}</ul>
+    </section>
+
+    <div class="filter-bar">
+      <input id="probeFilter" class="filter-input" type="search" placeholder="Filter rules, failure modes, or command evidence..." aria-label="Filter probe evidence" />
+    </div>
+
+    <main id="probePanels">
+      ${dimensionPanelsHtml || '<section class="panel"><p class="muted">No empirical dimensions had non-empty trace evidence.</p></section>'}
+    </main>
+
+    ${skipped.length > 0 ? `<section class="panel"><details><summary>Omitted Unpopulated Dimensions (${skipped.length} skipped — zero empty panels forced)</summary><ul class="cmd-list" style="margin-top:10px">${skippedListHtml}</ul></details></section>` : ''}
+  </div>
+  <script>
+    (function () {
+      var input = document.getElementById('probeFilter');
+      if (!input) return;
+      input.addEventListener('input', function () {
+        var q = String(input.value || '').trim().toLowerCase();
+        var rows = document.querySelectorAll('#probePanels tbody tr, #probePanels .sample-card');
+        for (var i = 0; i < rows.length; i++) {
+          var text = String(rows[i].textContent || '').toLowerCase();
+          rows[i].style.display = !q || text.indexOf(q) !== -1 ? '' : 'none';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+
+  return {
+    html,
+    populatedDimensions,
+    skippedEmptyDimensions,
+    designGapsRevealed
+  };
 }

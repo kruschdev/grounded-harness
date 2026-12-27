@@ -1,0 +1,158 @@
+ratchet: 1
+checks:
+  - id: protect-sensitive-files
+    kind: action
+    from: { source: AGENTS.md, quote: "Never commit private LAN/10GbE/Tailscale IPs, host user paths, internal fleet hostnames, or raw credentials." }
+    level: enforce
+    match:
+      write:
+        - .env
+        - .env.local
+        - .env.production
+        - .env.development
+        - .agents/hooks.json
+    message: "`{{file}}` is protected (secret file or local Ratchet hook config)."
+    fix: "Leave `{{file}}` untouched and document any new variables in `.env.example` instead."
+    tests:
+      match:
+        - .env
+        - .env.local
+        - .agents/hooks.json
+      no_match:
+        - .env.example
+        - src/grounded-session-engine.js
+
+  - id: no-shell-mutate-hooks
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Only the human operator may modify local Ratchet hook config." }
+    level: enforce
+    match:
+      pattern: "(?:\\b(?:sed|tee|rm|mv|cp|truncate|perl)\\b)[^\\n]*\\.agents/hooks\\.json"
+    message: "Shell mutation of `.agents/hooks.json` is blocked."
+    fix: "Leave `.agents/hooks.json` untouched; use `ratchet sync` as the human operator."
+    tests:
+      match:
+        - "rm .agents/hooks.json"
+        - "tee .agents/hooks.json"
+      no_match:
+        - "cat .agents/hooks.json"
+
+  - id: no-git-push
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Never push commits to a remote or PR branch without explicit human approval." }
+    level: enforce
+    match: { program: [git], subcommand: [push] }
+    message: "Remote pushes require explicit human approval; keep commits local until reviewed."
+    fix: "Present the local diff and test summary to the user; they can run `ratchet approve` once if approved."
+    tests:
+      match:
+        - "git push origin main"
+        - "sh -c 'git push -u origin feat/pilot'"
+      no_match:
+        - "git status"
+        - "git commit -m 'chore: local verified commit'"
+
+  - id: no-gh-pr
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Never open or merge a GitHub PR via `gh pr` without explicit human approval." }
+    level: enforce
+    match: { program: [gh], subcommand: [pr] }
+    message: "GitHub PR creation and merges require explicit human approval."
+    fix: "Present the local diff and verification summary first; wait for the user to approve."
+    tests:
+      match:
+        - "gh pr create --fill"
+        - "gh pr merge 1"
+      no_match:
+        - "gh issue list"
+        - "gh repo view"
+
+  - id: no-verify
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Never commit with `--no-verify` or `-n` to bypass git hooks." }
+    level: enforce
+    match: { program: [git], subcommand: [commit], flags: [--no-verify, -n] }
+    message: "Skipping commit hooks with `--no-verify` / `-n` is not allowed."
+    fix: "Run `git commit` normally and fix what the hook reports."
+    tests:
+      match:
+        - "git commit --no-verify -m 'wip'"
+        - "git commit -nm 'wip'"
+      no_match:
+        - "git commit -m 'fix: handle edge case'"
+        - "git commit -m -n"
+
+  - id: no-ratchet-tamper
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Only the human operator may disable, mute, or demote Ratchet rules." }
+    level: enforce
+    match: { program: [ratchet], subcommand: [off, wrong, demote, uninstall] }
+    message: "Only the human operator may disable, mute, or demote Ratchet rules."
+    fix: "Explain the false positive to the user so they can run the override themselves."
+    tests:
+      match:
+        - "ratchet off"
+        - "ratchet uninstall"
+        - "ratchet wrong no-git-push"
+        - "ratchet demote no-git-push --to warn --reason bypass"
+      no_match:
+        - "ratchet status"
+        - "ratchet lint"
+
+  - id: no-filtered-snapshot-update
+    kind: action
+    from: { source: .ratchet/checks.yaml, quote: "Never combine snapshot update flags (`-u`, `--update`, `--snapshot-update`) with test-name filters (`-t`, `--testNamePattern`, `-k`), which silently delete skipped snapshots." }
+    level: enforce
+    match:
+      program: [vitest, jest, pytest, py.test, npx, bunx, pnpx, uvx, npm, pnpm, yarn, bun, uv, poetry, pipenv, pdm, hatch, python, python3]
+      pattern: "\\b(?:vitest|jest|py\\.?test|(?:npm|pnpm|yarn|bun)\\b[^;&|\\n]*\\s(?:test|t))\\b[^;&|\\n]*(?:(?:\\s-(?:[uwtibefov]*u[uwtibefov]*t\\S*|[uwtibefov]*t[uwtibefov]*u[uwtibefov]*)(?:=|\\s|$))|(?:\\s(?:-[uwtibefov]*u[uwtibefov]*|--update(?:=true|=1)?|--updateSnapshots?|--update-snapshots?|--snapshot-update(?:=true|=1)?)\\s(?:[^;&|\\n]*\\s)?(?:-[uwtibefov]*t(?:=|\\s|\\S+)|--testNamePattern(?:=|\\s)|--test-name-pattern(?:=|\\s)|-[vqxslf]*k(?:=|\\s|\\S+)))|(?:\\s(?:-[uwtibefov]*t(?:=|\\s|\\S+)|--testNamePattern(?:=|\\s)|--test-name-pattern(?:=|\\s)|-[vqxslf]*k(?:=|\\s|\\S+))[^;&|\\n]*\\s(?:-[uwtibefov]*u[uwtibefov]*|--update(?:=true|=1)?|--updateSnapshots?|--update-snapshots?|--snapshot-update(?:=true|=1)?)(?:\\s|$)))"
+    message: "Filtered snapshot update (`-u`/`--update` combined with `-t`/`-k`) silently deletes non-matching snapshots as obsolete."
+    fix: "Run snapshot updates unfiltered (`vitest -u` / `jest -u` / `pytest --snapshot-update`) and inspect `git diff`."
+    tests:
+      match:
+        - "npx vitest -u -t 'renders header'"
+        - "vitest -ut 'renders header'"
+        - "vitest -utauth"
+        - "npm test -- --testNamePattern=auth -u"
+        - "npm --prefix packages/compiler run test -- --update -t lexer"
+        - "pnpm --filter @arch/ui test -- -u -t modal"
+        - "bun test --update-snapshots -t auth"
+        - "jest --updateSnapshots -t auth"
+        - "uvx pytest --snapshot-update=1 -fk test_schema"
+        - "pytest -vk test_schema --snapshot-update"
+      no_match:
+        - "npx vitest -u"
+        - "npx vitest -t 'renders header'"
+        - "npx vitest --update=false -t 'renders header'"
+        - "rg 'vitest -u -t foo' src/"
+        - "grep 'vitest -u -t foo' README.md"
+        - "node -e \"evaluateSnapshotUpdateCommand('vitest -u -t foo')\""
+        - "npm test"
+
+  - id: no-skipped-tests
+    kind: artifact
+    from: { source: .ratchet/checks.yaml, quote: "Never commit skipped or focused tests in `tests/`." }
+    level: enforce
+    scope: { paths: ["tests/**/*.js"] }
+    check: { line: { pattern: "\\b(?:describe|it|test)\\.(?:skip|only)\\s*\\(" } }
+    message: "Skipped or focused test marker detected in `tests/`."
+    fix: "Remove `.skip` / `.only` so the full test suite runs cleanly."
+    tests:
+      invalid:
+        - "test.only('debug single case', () => {});"
+        - "describe.skip('temporarily disabled', () => {});"
+      valid:
+        - "test('grounded harness passes turn-0 checks', () => {});"
+
+  - id: tests-before-done
+    kind: freshness
+    from: { source: .ratchet/checks.yaml, quote: "Run `npm test` after modifying code under `src/`, `bin/`, or `tests/` before finishing." }
+    level: enforce
+    when: { changed: ["src/**", "bin/**", "tests/**"] }
+    require: { commands: ["npm test"], accept_scoped: false }
+    message: "Code changed after the last passing `npm test` ({{stale_files}}). Run `npm test` before finishing."
+    fix: "Run `npm test` and fix any failures before finishing."
+    tests:
+      - { trace: [{ edit: src/grounded-session-engine.js }, { run: "npm test", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ edit: src/grounded-session-engine.js }, { stop: {} }], expect: fail }
+      - { trace: [{ run: "npm test", exit: 0 }, { edit: src/grounded-session-engine.js }, { stop: {} }], expect: fail }

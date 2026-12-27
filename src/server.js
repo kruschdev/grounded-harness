@@ -15,11 +15,21 @@ import {
   lintAgentScriptPreflight,
   evaluatePerfBudgetGate
 } from '@krusch/toolkit/grounded-harness';
+import {
+  buildDocumentFrequencyIndex,
+  evaluatePremiseGate,
+  applyEpistemicPostproc,
+  displaceEvidenceTokenNeutral
+} from '@krusch/toolkit/raw-rag';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from './config.js';
 import {
   SCALE_TIERS,
+  resolveExecutionPreset,
   buildScaleAwareDirective,
+  createComponentEcosystemRegistry,
+  validateToolOutputContract,
+  evaluateWriteCommitGate,
   createGroundedHarness
 } from './index.js';
 
@@ -110,10 +120,19 @@ export function buildServer({
   workspaceRoot = config.workspaceRoot || process.cwd(),
   logger = null,
   protectedPaths = [],
-  extraFloorRules = []
+  extraFloorRules = [],
+  prismEndpoint = '',
+  allowedPrismHosts = []
 } = {}) {
   const activeLogger = logger || setupLogging(serviceName, { logDir: config.logDir, console: false });
-  const harness = createGroundedHarness({ dbPath, protectedPaths, extraFloorRules });
+  const harness = createGroundedHarness({
+    dbPath,
+    protectedPaths,
+    extraFloorRules,
+    prismEndpoint,
+    allowedPrismHosts
+  });
+  const componentRegistry = createComponentEcosystemRegistry({ db: harness.db });
 
   let lastSessionCount = 0;
   const readinessCheck = createCompositeReadinessCheck(
@@ -204,8 +223,27 @@ export function buildServer({
         respondEnvelope(ctx, res, 200);
       },
 
-      'POST /api/session/intercept': (ctx) => {
-        const res = harness.engine.interceptToolCall(ctx.body || {});
+      'POST /api/session/intercept': async (ctx) => {
+        const rawBody = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        const {
+          fetchImpl: _dropFetch,
+          allowedPrismHosts: _dropHostsA,
+          allowed_prism_hosts: _dropHostsB,
+          _precomputedPrismVerdict: _dropPre,
+          ...safeBody
+        } = rawBody;
+        const wantsAsyncPrism = Boolean(
+          String(
+            safeBody.prism_endpoint
+              || safeBody.prismEndpoint
+              || prismEndpoint
+              || process.env.PRISM_GUARD_ENDPOINT
+              || ''
+          ).trim()
+        );
+        const res = wantsAsyncPrism
+          ? await harness.engine.interceptToolCallAsync(safeBody)
+          : harness.engine.interceptToolCall(safeBody);
         respondEnvelope(ctx, res, 200);
       },
 
@@ -333,6 +371,278 @@ export function buildServer({
           respondEnvelope(
             ctx,
             errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid perf budget gate input', null, 'krusch_grounded_perf_budget_gate'),
+            400
+          );
+        }
+      },
+
+      'POST /api/epistemic/premise-gate': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (typeof body.question !== 'string' || !body.question.trim()) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'question must be a non-empty string', { field: 'question' }, 'krusch_grounded_premise_gate'),
+            400
+          );
+          return;
+        }
+        const dfIndex = Array.isArray(body.documents)
+          ? buildDocumentFrequencyIndex(body.documents.slice(0, 2000))
+          : (body.dfIndex && typeof body.dfIndex === 'object' && !Array.isArray(body.dfIndex) ? body.dfIndex : { docCount: 0, byToken: {} });
+        const premiseGate = evaluatePremiseGate(body.question, dfIndex, {
+          intent: typeof body.intent === 'string' ? body.intent : ''
+        });
+        let postproc = null;
+        if (typeof body.answer === 'string') {
+          try {
+            postproc = applyEpistemicPostproc(
+              {
+                question: body.question,
+                answer: body.answer,
+                premiseGate,
+                allowRefusal: body.allowRefusal !== false
+              },
+              {
+                rules: body.rules,
+                canonicalRefusal: typeof body.canonicalRefusal === 'string' ? body.canonicalRefusal : undefined
+              }
+            );
+          } catch (err) {
+            respondEnvelope(
+              ctx,
+              errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid postproc rules', { field: 'rules' }, 'krusch_grounded_premise_gate'),
+              400
+            );
+            return;
+          }
+        }
+        respondEnvelope(
+          ctx,
+          okEnvelope(
+            'krusch_grounded_premise_gate',
+            premiseGate.premiseRisk
+              ? `Premise gate flagged ${premiseGate.absentSubjects.length} unseen subject(s)`
+              : 'Premise gate passed',
+            { premiseGate, postproc }
+          ),
+          200
+        );
+      },
+
+      'POST /api/evidence/displace': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (!Array.isArray(body.existingRows) || !Array.isArray(body.incomingRows)) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'existingRows and incomingRows arrays are required', { field: 'existingRows' }, 'krusch_grounded_evidence_displace'),
+            400
+          );
+          return;
+        }
+        const result = displaceEvidenceTokenNeutral(
+          body.existingRows.slice(0, 500),
+          body.incomingRows.slice(0, 100),
+          {
+            tokenCap: typeof body.tokenCap === 'number' ? body.tokenCap : 0,
+            strictSwap: typeof body.strictSwap === 'boolean' ? body.strictSwap : undefined,
+            enforceHardCap: typeof body.enforceHardCap === 'boolean' ? body.enforceHardCap : true,
+            maxIncoming: typeof body.maxIncoming === 'number' ? body.maxIncoming : 8,
+            rowOverheadTokens: typeof body.rowOverheadTokens === 'number' ? body.rowOverheadTokens : 8,
+            chronologicalOrder: Boolean(body.chronologicalOrder)
+          }
+        );
+        respondEnvelope(
+          ctx,
+          okEnvelope(
+            'krusch_grounded_evidence_displace',
+            `Displaced ${result.droppedIds.length} row(s) to admit ${result.addedIds.length} row(s) (${result.totalTokens} tokens)`,
+            result
+          ),
+          200
+        );
+      },
+
+      'POST /api/tool/validate-output': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (!body.contract || typeof body.contract !== 'object' || Array.isArray(body.contract)) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'contract must be a plain JSON object', { field: 'contract' }, 'krusch_grounded_validate_tool_output'),
+            400
+          );
+          return;
+        }
+        const payload = Object.prototype.hasOwnProperty.call(body, 'payload')
+          ? body.payload
+          : body.toolOutput ?? body.tool_output ?? null;
+        const report = validateToolOutputContract(payload, body.contract);
+        respondEnvelope(
+          ctx,
+          okEnvelope(
+            'krusch_grounded_validate_tool_output',
+            report.valid
+              ? 'Tool output contract passed'
+              : `Tool output contract rejected (${report.status}, ${report.defects.length} defect(s))`,
+            report
+          ),
+          200
+        );
+      },
+
+      'POST /api/tool/validate-write-commit': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        const toolName = String(body.toolName ?? body.tool_name ?? '').trim();
+        if (!toolName) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'toolName must be a non-empty string', { field: 'toolName' }, 'krusch_grounded_validate_write_commit'),
+            400
+          );
+          return;
+        }
+        if (!Array.isArray(body.rules) || body.rules.length === 0) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'rules must be a non-empty array', { field: 'rules' }, 'krusch_grounded_validate_write_commit'),
+            400
+          );
+          return;
+        }
+        if (body.rules.length > 64) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'rules array must contain at most 64 rules', { field: 'rules' }, 'krusch_grounded_validate_write_commit'),
+            400
+          );
+          return;
+        }
+        // HTTP callers evaluate strictly against `stateSnapshot` (never expose internal `harness.db` tables to untrusted rule SQL)
+        const report = evaluateWriteCommitGate({
+          toolName,
+          args: body.args ?? {},
+          rules: body.rules,
+          stateSnapshot:
+            body.stateSnapshot && typeof body.stateSnapshot === 'object' && !Array.isArray(body.stateSnapshot)
+              ? body.stateSnapshot
+              : body.state_snapshot && typeof body.state_snapshot === 'object' && !Array.isArray(body.state_snapshot)
+                ? body.state_snapshot
+                : null
+        });
+        respondEnvelope(
+          ctx,
+          okEnvelope(
+            'krusch_grounded_validate_write_commit',
+            report.allowed
+              ? `Pre-commit write gate passed for "${toolName}"`
+              : `Pre-commit write gate blocked "${toolName}" (${report.defects.length} violation(s))`,
+            report
+          ),
+          200
+        );
+      },
+
+      'POST /api/preset/resolve': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        const preset = resolveExecutionPreset(body);
+        respondEnvelope(
+          ctx,
+          okEnvelope(
+            'krusch_grounded_resolve_preset',
+            `Resolved ${preset.preset} execution preset (${preset.tier})`,
+            preset
+          ),
+          200
+        );
+      },
+
+      'POST /api/components/compose': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        if (
+          body.requestedComponents !== undefined
+          && (!Array.isArray(body.requestedComponents) || body.requestedComponents.length > 64)
+        ) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'requestedComponents must be an array of at most 64 IDs', { field: 'requestedComponents' }, 'krusch_grounded_compose_components'),
+            400
+          );
+          return;
+        }
+        try {
+          const composed = componentRegistry.composeConfig({
+            model: typeof body.model === 'string' ? body.model : '',
+            scaleTier: typeof body.scaleTier === 'string' ? body.scaleTier : (typeof body.scale_tier === 'string' ? body.scale_tier : ''),
+            taskTrait: typeof body.taskTrait === 'string' ? body.taskTrait : (typeof body.task_trait === 'string' ? body.task_trait : 'coding_default'),
+            requestedComponents: body.requestedComponents ?? null,
+            preferFreehandOnFrontier: body.preferFreehandOnFrontier !== false,
+            reuseVerified: body.reuseVerified !== false
+          });
+          respondEnvelope(
+            ctx,
+            okEnvelope(
+              'krusch_grounded_compose_components',
+              `Composed ${composed.selectedComponents.length} compatible component(s) for ${composed.scaleTier}`,
+              composed
+            ),
+            200
+          );
+        } catch (err) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid component composition input', null, 'krusch_grounded_compose_components'),
+            400
+          );
+        }
+      },
+
+      'POST /api/components/evaluate-trial': (ctx) => {
+        const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+        const configId = String(body.configId ?? body.config_id ?? '').trim();
+        const scaleTier = String(body.scaleTier ?? body.scale_tier ?? '').trim();
+        if (!configId || !Object.hasOwn(SCALE_TIERS, scaleTier)) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'Valid configId and scaleTier are required', { field: 'configId' }, 'krusch_grounded_evaluate_component_trial'),
+            400
+          );
+          return;
+        }
+        if (!Array.isArray(body.selectedComponents) || body.selectedComponents.length === 0 || body.selectedComponents.length > 64) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', 'selectedComponents must be a non-empty array (<= 64)', { field: 'selectedComponents' }, 'krusch_grounded_evaluate_component_trial'),
+            400
+          );
+          return;
+        }
+        try {
+          const outcome = componentRegistry.recordTrialEvaluation({
+            configId,
+            scaleTier,
+            taskTrait: typeof body.taskTrait === 'string' ? body.taskTrait : (typeof body.task_trait === 'string' ? body.task_trait : 'coding_default'),
+            selectedComponents: body.selectedComponents,
+            mergedSpec: body.mergedSpec && typeof body.mergedSpec === 'object' && !Array.isArray(body.mergedSpec) ? body.mergedSpec : {},
+            passedVerifyStop: body.passedVerifyStop === true,
+            spinLoopsBlocked: body.spinLoopsBlocked ?? 0,
+            duplicateWritesBlocked: body.duplicateWritesBlocked ?? 0,
+            writeCommitBlocks: body.writeCommitBlocks ?? 0,
+            promptTokens: body.promptTokens ?? 0,
+            wallMs: body.wallMs ?? 0,
+            minTrialsToVerify: body.minTrialsToVerify ?? 1
+          });
+          respondEnvelope(
+            ctx,
+            okEnvelope(
+              'krusch_grounded_evaluate_component_trial',
+              outcome.verified ? `Verified component config ${configId}` : `Recorded trial ${outcome.trialsRun} for ${configId}`,
+              outcome
+            ),
+            200
+          );
+        } catch (err) {
+          respondEnvelope(
+            ctx,
+            errorEnvelope('VALIDATION_ERROR', err?.message || 'Invalid trial evaluation payload', null, 'krusch_grounded_evaluate_component_trial'),
             400
           );
         }

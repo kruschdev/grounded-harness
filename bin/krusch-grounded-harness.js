@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineCli } from '@krusch/toolkit/cli';
-import { okEnvelope, attachGracefulShutdown } from '@krusch/toolkit/http';
+import { okEnvelope, errorEnvelope, attachGracefulShutdown } from '@krusch/toolkit/http';
 import { setupLogging } from '@krusch/toolkit/log';
 import { config } from '../src/config.js';
 import {
@@ -178,10 +178,15 @@ export const cli = defineCli({
         'prefer-small-active': { type: 'boolean', default: false }
       },
       run: async ({ values, io }) => {
+        const parsePositiveFiniteOpt = (raw) => {
+          if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+          const n = Number(raw);
+          return Number.isFinite(n) && n > 0 ? n : undefined;
+        };
         const profile = resolveScaleProfile({
           model: values.model,
-          activeParamsB: values['active-params'] ? Number(values['active-params']) : undefined,
-          totalParamsB: values['total-params'] ? Number(values['total-params']) : undefined,
+          activeParamsB: parsePositiveFiniteOpt(values['active-params']),
+          totalParamsB: parsePositiveFiniteOpt(values['total-params']),
           thinkingEnabled: values.thinking ? true : undefined,
           preferThinkingStepForSmallActive: Boolean(values['prefer-small-active'])
         });
@@ -265,6 +270,7 @@ export const cli = defineCli({
           const checks = {
             sqliteWalMemory: mcpCheck.harness.db.isOpen(),
             mcpToolCount: toolsResp.tools.length,
+            mcpToolCountValid: toolsResp.tools.length === GROUNDED_MCP_TOOLS.length,
             allToolsAnnotated: toolsResp.tools.every(
               (t) =>
                 t.annotations &&
@@ -302,12 +308,26 @@ export const cli = defineCli({
               driftAllowProbe.decision === 'ALLOW'
           };
 
-          const allOk = Object.values(checks).every(Boolean);
-          const env = okEnvelope(
-            'krusch_grounded_doctor',
-            allOk ? 'All krusch-grounded-harness health & invariant checks passed' : 'One or more checks failed',
-            { ok: allOk, checks, registeredMcpTools: GROUNDED_MCP_TOOLS.map((t) => t.name) }
+          const allOk = Object.entries(checks).every(([k, v]) =>
+            k === 'mcpToolCount' ? v === GROUNDED_MCP_TOOLS.length : v === true
           );
+          const payload = {
+            ok: allOk,
+            checks,
+            registeredMcpTools: GROUNDED_MCP_TOOLS.map((t) => t.name)
+          };
+          const env = allOk
+            ? okEnvelope(
+                'krusch_grounded_doctor',
+                'All krusch-grounded-harness health & invariant checks passed',
+                payload
+              )
+            : errorEnvelope(
+                'DOCTOR_CHECK_FAILED',
+                'One or more checks failed',
+                payload,
+                'krusch_grounded_doctor'
+              );
           if (!values.json) {
             io.stdout(env.summary);
             for (const [k, v] of Object.entries(checks)) {
@@ -338,7 +358,7 @@ export const cli = defineCli({
     },
 
     'evolve-rules': {
-      summary: 'Mine failure trajectories and synthesize holdout-verified Meta-Harness rules',
+      summary: 'Mine failure trajectories, synthesize holdout-verified Meta-Harness rules, and optionally emit a self-grounded HTML probe',
       options: {
         results: { type: 'string', short: 'r', default: '' },
         'traj-dir': { type: 'string', short: 't', default: '' },
@@ -346,7 +366,9 @@ export const cli = defineCli({
         provider: { type: 'string', default: 'ollama' },
         model: { type: 'string', short: 'm', default: 'qwen3-coder-30b-moe:latest' },
         'api-url': { type: 'string', default: '' },
-        out: { type: 'string', short: 'o', default: '' }
+        out: { type: 'string', short: 'o', default: '' },
+        'html-probe': { type: 'string', default: '' },
+        'db-path': { type: 'string', default: '' }
       },
       run: async ({ values, io }) => {
         const resultsPaths = String(values.results || '')
@@ -367,7 +389,9 @@ export const cli = defineCli({
           provider: values.provider || 'ollama',
           model: values.model || 'qwen3-coder-30b-moe:latest',
           apiUrl: values['api-url'] || undefined,
-          outputPath: values.out || ''
+          outputPath: values.out || '',
+          htmlProbePath: values['html-probe'] || '',
+          dbPath: values['db-path'] || ''
         });
 
         if (!res.ok) {
@@ -401,6 +425,11 @@ export const cli = defineCli({
               io.stdout(`    - [${r.id}] ${r.status}: ${r.reason}`);
             }
           }
+          if (res.data.probe) {
+            io.stdout(
+              `  Self-Grounded HTML Probe: ${res.data.probe.htmlProbePath || '(in-memory)'} | populated=[${res.data.probe.populatedDimensions.join(', ')}] | skipped=${res.data.probe.skippedEmptyDimensions.length}`
+            );
+          }
         }
         return res;
       }
@@ -412,8 +441,26 @@ export const cli = defineCli({
         'db-path': { type: 'string', default: config.dbPath }
       },
       run: async ({ values }) => {
-        await startGroundedMcpServer({ dbPath: values['db-path'] || config.dbPath, connect: true });
-        return okEnvelope('krusch_grounded_mcp', 'Started stdio MCP server', {});
+        // Suppress defineCli post-run JSON stdout serialization so stdio JSON-RPC framing stays pure
+        values.json = false;
+        const mcpSrv = await startGroundedMcpServer({
+          dbPath: values['db-path'] || config.dbPath,
+          connect: true
+        });
+        await new Promise((resolve) => {
+          let closed = false;
+          const done = () => {
+            if (closed) return;
+            closed = true;
+            process.stdin.removeListener('end', done);
+            process.stdin.removeListener('close', done);
+            mcpSrv.close();
+            resolve();
+          };
+          process.stdin.once('end', done);
+          process.stdin.once('close', done);
+        });
+        return okEnvelope('krusch_grounded_mcp', 'Stopped stdio MCP server cleanly', {});
       }
     },
 
@@ -424,20 +471,36 @@ export const cli = defineCli({
         'db-path': { type: 'string', default: config.dbPath }
       },
       run: async ({ values, io }) => {
-        const port = Number(values.port) || config.port;
+        const rawPort = String(values.port ?? '').trim();
+        const parsedPort = rawPort === '' ? Number.NaN : Number(rawPort);
+        const requestedPort =
+          Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535
+            ? parsedPort
+            : config.port;
         const logger = setupLogging(config.serviceName, { logDir: config.logDir });
         const { server, close } = buildServer({
           dbPath: values['db-path'] || config.dbPath,
           logger
         });
-        await new Promise((resolve) => {
-          server.listen(port, () => {
-            io.stdout(`${config.serviceName} listening on port ${port}`);
+        let actualPort = requestedPort;
+        await new Promise((resolve, reject) => {
+          const onError = (err) => {
+            close();
+            reject(err);
+          };
+          server.once('error', onError);
+          server.listen(requestedPort, () => {
+            server.removeListener('error', onError);
+            const addr = server.address();
+            if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+              actualPort = addr.port;
+            }
+            io.stdout(`${config.serviceName} listening on port ${actualPort}`);
             resolve();
           });
         });
         attachGracefulShutdown(server, [close], { logger });
-        return okEnvelope('krusch_grounded_serve', `Listening on port ${port}`, { port });
+        return okEnvelope('krusch_grounded_serve', `Listening on port ${actualPort}`, { port: actualPort });
       }
     }
   }

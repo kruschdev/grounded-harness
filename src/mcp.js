@@ -241,9 +241,11 @@ export const GROUNDED_MCP_TOOLS = [
  */
 export async function startGroundedMcpServer({
   dbPath = config.dbPath,
-  connect = true
+  connect = true,
+  prismEndpoint = '',
+  allowedPrismHosts = []
 } = {}) {
-  const harness = createGroundedHarness({ dbPath });
+  const harness = createGroundedHarness({ dbPath, prismEndpoint, allowedPrismHosts });
 
   const handler = async (name, args = {}) => {
     switch (name) {
@@ -259,8 +261,28 @@ export async function startGroundedMcpServer({
       }
       case 'krusch_grounded_session_start':
         return harness.engine.startSession(args);
-      case 'krusch_grounded_intercept':
-        return harness.engine.interceptToolCall(args);
+      case 'krusch_grounded_intercept': {
+        const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+        const {
+          fetchImpl: _dropFetch,
+          allowedPrismHosts: _dropHostsA,
+          allowed_prism_hosts: _dropHostsB,
+          _precomputedPrismVerdict: _dropPre,
+          ...cleanArgs
+        } = safeArgs;
+        const wantsAsyncPrism = Boolean(
+          String(
+            cleanArgs.prism_endpoint
+              || cleanArgs.prismEndpoint
+              || prismEndpoint
+              || process.env.PRISM_GUARD_ENDPOINT
+              || ''
+          ).trim()
+        );
+        return wantsAsyncPrism
+          ? harness.engine.interceptToolCallAsync(cleanArgs)
+          : harness.engine.interceptToolCall(cleanArgs);
+      }
       case 'krusch_grounded_outcome':
         return harness.engine.recordToolOutcome(args);
       case 'krusch_grounded_verify_stop':
