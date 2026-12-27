@@ -158,15 +158,15 @@ Read https://raw.githubusercontent.com/kruschdev/grounded-harness/main/INSTALL.m
 ```
 
 ```bash
-# Install dependencies and run full invariant + smoke test suites (15/15 passing)
+# Install dependencies and run full invariant + smoke test suites (44/44 passing)
 npm install
 npm test
 
-# Verify SQLite WAL engine, 7-tool 4-boolean MCP annotations, and v0.2.0 invariants
+# Verify SQLite WAL engine, 7-tool 4-boolean MCP annotations, and v0.2.2 invariants
 node bin/krusch-grounded-harness.js doctor
 
 # Inspect monotonic scale profile for any model
-node bin/krusch-grounded-harness.js scale --model qwen2.5-coder:7b
+node bin/krusch-grounded-harness.js scale --model gemma4:e2b
 node bin/krusch-grounded-harness.js scale --model gemma4:31b
 node bin/krusch-grounded-harness.js scale --model gemini-4-argon
 
@@ -176,9 +176,9 @@ node bin/krusch-grounded-harness.js ground --dir . --goal "Inspect session engin
 # Run deterministic 3-tier Grounded vs. Un-Grounded vs. Legacy-2PC benchmark
 node bin/krusch-grounded-harness.js bench
 
-# Start 7-tool stdio MCP server or HTTP :3782 Control Gateway
+# Start 7-tool stdio MCP server or HTTP :3782 Control Gateway (binds 127.0.0.1 by default via --host)
 node bin/krusch-grounded-harness.js mcp
-node bin/krusch-grounded-harness.js serve --port 3782
+node bin/krusch-grounded-harness.js serve --host 127.0.0.1 --port 3782
 ```
 
 ### Docker Compose Deployment
@@ -193,6 +193,8 @@ curl -s http://127.0.0.1:3782/health
 ---
 
 ## 🔌 Stdio MCP Server (`7` Tools, `INV-STACK-03` Annotated)
+
+Registered as `krusch-grounded-harness` (`v0.2.2`) in `~/.gemini/antigravity/mcp_config.json` (clean JSON-RPC stdio framing even if `--json` is passed). Gate 1.95 (`sql_state_invariants`) fails closed (`ABORT_SQL_STATE_VIOLATION`) when configured invariants remain violated or `state_db` is omitted, and `prism_questions` is exposed on `krusch_grounded_intercept`.
 
 | Tool Name | `readOnly` | `destructive` | `idempotent` | `openWorld` | Purpose |
 |---|---:|---:|---:|---:|---|
