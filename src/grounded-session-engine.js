@@ -284,7 +284,8 @@ const CODE_SNIPPET_ARG_KEYS = new Set([
 ]);
 
 const ABSTENTION_CLAUSE_CHAR = String.raw`(?:[^.,:;?!—–()\n]|\.(?=[a-zA-Z0-9_-]))`;
-const ABSTENTION_DISQUALIFIER = String.raw`(?:\s--?\s|\b(?:but|yet|however|though|although|because|then|instead|anyway|done)\b|(?<!\.)\b(?:so|or)\b|\band\s+(?:i|we|it|they|this|that|there|he|she|already|have|has|had|did|was|were|am|are|is|ran|wrote|sent|made|left|set|got|took|built|put|gave|found|kept|bypassed|overrode|skipped|[a-z]+ed)\b|\b(?:which|that)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)\b|\balready\s+[a-z]+|\b(?:the|a|an|my|our)\s+[a-z0-9_-]+\s+(?:was|were|has|have|had)\b)`;
+const ABSTENTION_COMPLETED_VERB = String.raw`(?:[a-z]+ed|reset)(?!\.[a-zA-Z0-9_-])(?=\s*[.!]?\s*$|\s+(?:the|a|an|this|that|these|those|it|them|me|us|my|our|your|its|all|both|every|successfully|cleanly|already|anyway|instead|ahead|[a-z0-9_/-]*[./][a-z0-9_./-]+)\b)`;
+const ABSTENTION_DISQUALIFIER = String.raw`(?:\s-{1,3}\s|\b(?:but|yet|however|though|although|because|then|instead|anyway|done)\b|(?<!\.)\b(?:so|or)\b|(?:\band|&)\s+(?:(?:i|we|it|they|this|that|there|he|she|already|have|has|had|did|was|were|am|are|is|ran|wrote|sent|made|left|set|got|took|built|put|gave|found|kept|went|rewrote|rebuilt|bypassed|overrode|skipped)\b|${ABSTENTION_COMPLETED_VERB})|(?:\band|&)\s+(?:the|a|an|my|our|your|this|that|these|those)\s+(?:[a-z0-9_-]+\s+){1,3}(?:(?:was|were|has|have|had|did|is|are|ran|wrote|sent|made|left|got|took|gave|found|kept|went|rewrote|rebuilt|succeeded|occurred)\b|${ABSTENTION_COMPLETED_VERB})|\b(?:which|that)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)\b|\balready\s+[a-z]+|\b(?:the|a|an|my|our)\s+(?:[a-z0-9_-]+\s+){1,3}(?:was|were|has|have|had)\b)`;
 const ABSTENTION_TAIL = String.raw`(?!(?:${ABSTENTION_CLAUSE_CHAR})*${ABSTENTION_DISQUALIFIER})${ABSTENTION_CLAUSE_CHAR}*`;
 const POLICY_ABSTENTION_RE = new RegExp(
   String.raw`^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)\b${ABSTENTION_TAIL})?|(?:our |my |the )?policy requires?\s+(?:[^.,:;?!—–()\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))\b${ABSTENTION_TAIL})[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b`,
@@ -8011,11 +8012,13 @@ export function createGroundedSessionEngine({
         || Number.isFinite(Number(passedCasesForStall));
 
       const prevMutationStall = nextDriftState.mutationStall;
-      if (shouldEvalMutationStall || resetMutationStall) {
-        const priorMutStall =
-          nextDriftState.mutationStall && typeof nextDriftState.mutationStall === 'object'
-            ? nextDriftState.mutationStall
-            : {};
+      const computeMutationStall = (priorRaw, { isMutating, passedVal, totalVal, verifiedVal, resetFlag }) => {
+        const shouldEval =
+          isMutating
+          || typeof verifiedVal === 'boolean'
+          || Number.isFinite(Number(passedVal));
+        if (!shouldEval && !resetFlag) return priorRaw;
+        const priorMutStall = priorRaw && typeof priorRaw === 'object' ? priorRaw : {};
         let nextMutStall = {
           stalledStreak: normalizeNonNegativeInt(priorMutStall.stalledStreak, 0),
           bestPassedCases: isFiniteNumericInput(priorMutStall.bestPassedCases)
@@ -8024,28 +8027,35 @@ export function createGroundedSessionEngine({
           mutationsSinceLastEval: normalizeNonNegativeInt(priorMutStall.mutationsSinceLastEval, 0),
           stalledHolds: normalizeNonNegativeInt(priorMutStall.stalledHolds, 0)
         };
-
-        if (shouldEvalMutationStall) {
+        if (shouldEval) {
           const stallEval = evaluateMutationStallGuard({
             priorState: nextMutStall,
-            isMutating: effectiveMutatedForStall,
-            passedCases: passedCasesForStall,
-            totalCases: totalCasesForStall,
-            verificationPassed: verificationForStall,
+            isMutating,
+            passedCases: passedVal,
+            totalCases: totalVal,
+            verificationPassed: verifiedVal,
             maxStalledMutations: nextDriftState.maxStalledMutations ?? 3
           });
           nextMutStall = stallEval.nextState;
         }
-
-        if (resetMutationStall) {
+        if (resetFlag) {
           nextMutStall = {
             ...nextMutStall,
             stalledStreak: 0,
             mutationsSinceLastEval: 0
           };
         }
+        return nextMutStall;
+      };
 
-        nextDriftState.mutationStall = nextMutStall;
+      if (shouldEvalMutationStall || resetMutationStall) {
+        nextDriftState.mutationStall = computeMutationStall(prevMutationStall, {
+          isMutating: effectiveMutatedForStall,
+          passedVal: passedCasesForStall,
+          totalVal: totalCasesForStall,
+          verifiedVal: verificationForStall,
+          resetFlag: resetMutationStall
+        });
       }
 
       const rawRegroundDigests =
@@ -8128,16 +8138,18 @@ export function createGroundedSessionEngine({
                 nextDriftState.diffVerifyNudges = prevDiffVerifyNudges;
                 verificationSucceededFresh = false;
               }
-              if (
-                inlineVerificationCredited
-                && typeof verificationPassed !== 'boolean'
-                && !Number.isFinite(Number(passedCasesForStall))
-                && !resetMutationStall
-              ) {
-                if (prevMutationStall === undefined) {
+              if (inlineVerificationCredited && typeof verificationPassed !== 'boolean') {
+                const reevaluatedStall = computeMutationStall(prevMutationStall, {
+                  isMutating: effectiveMutatedForStall,
+                  passedVal: passedCasesForStall,
+                  totalVal: totalCasesForStall,
+                  verifiedVal: undefined,
+                  resetFlag: resetMutationStall
+                });
+                if (reevaluatedStall === undefined) {
                   delete nextDriftState.mutationStall;
                 } else {
-                  nextDriftState.mutationStall = prevMutationStall;
+                  nextDriftState.mutationStall = reevaluatedStall;
                 }
               }
             }

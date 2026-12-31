@@ -25,6 +25,7 @@
  * Pure Node 22 ESM with zero CSO leaks (`INV-GH-06`, `INV-GH-07`).
  */
 
+import path from 'node:path';
 import { okEnvelope } from '@krusch/toolkit/http';
 import { calibrateChoiceLogprobs } from '@krusch/toolkit/decide';
 
@@ -1466,11 +1467,14 @@ function hasUnquotedCommandSubstitution(src) {
 }
 
 function isStdinPath(arg) {
+  if (typeof arg !== 'string' || !arg) return false;
+  const norm = path.posix.normalize(arg);
   return (
-    arg === '-'
-    || arg === '/dev/stdin'
-    || arg === '/dev/fd/0'
-    || arg === '/proc/self/fd/0'
+    norm === '-'
+    || norm === '/dev/stdin'
+    || norm === '/dev/fd/0'
+    || norm === '/proc/self/fd/0'
+    || norm === '/proc/thread-self/fd/0'
   );
 }
 
@@ -1545,8 +1549,8 @@ function doesInterpreterExecuteStdin(segment) {
         const a = args[i];
         if (a === '--') return i + 1 < args.length && isStdinPath(args[i + 1]);
         if (
-          a === '-c' || a === '--config' || a === '--import-map' || a === '--lock'
-          || a === '--env-file' || a === '--ext' || a === '--reload' || a === '-r'
+          a === '-c' || a === '--config' || a === '--import-map'
+          || a === '--env-file' || a === '--ext'
           || a === '--seed' || a === '--v8-flags' || a === '--cert' || a === '--location'
         ) {
           i += 1;
@@ -1560,7 +1564,8 @@ function doesInterpreterExecuteStdin(segment) {
     return args.length === 0 || isStdinPath(args[0]);
   }
   if (bin === 'ruby' || bin === 'perl' || bin === 'php') {
-    const valueFlags = bin === 'ruby' ? 'rICEK' : bin === 'perl' ? 'IMmC' : 'dczBFE';
+    const valueFlags = bin === 'ruby' ? 'rICEK' : bin === 'perl' ? 'I' : 'dczBE';
+    const attachedOnlyFlags = bin === 'perl' ? 'MmC0ix' : '';
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
@@ -1568,9 +1573,16 @@ function doesInterpreterExecuteStdin(segment) {
       if (a.startsWith('-') && a !== '-') {
         for (let j = 1; j < a.length; j += 1) {
           const fl = a[j];
-          if (bin === 'php' && (fl === 'r' || fl === 'f')) return false;
+          if (bin === 'php' && (fl === 'r' || fl === 'R')) return false;
+          if (bin === 'php' && (fl === 'f' || fl === 'F')) {
+            const fArg = j === a.length - 1 ? args[i + 1] : a.slice(j + 1);
+            return isStdinPath(fArg);
+          }
           if (bin === 'ruby' && fl === 'e') return false;
           if (bin === 'perl' && (fl === 'e' || fl === 'E')) return false;
+          if (attachedOnlyFlags.includes(fl)) {
+            break;
+          }
           if (valueFlags.includes(fl)) {
             if (j === a.length - 1) i += 1;
             break;
@@ -1723,7 +1735,11 @@ function doesSqlClientExecuteStdin(segment) {
     const valueFlags = 'uhPDS';
     const longValueFlags = new Set([
       '--user', '--host', '--port', '--socket', '--database',
-      '--default-character-set', '--ssl-ca', '--defaults-file'
+      '--default-character-set', '--ssl-ca', '--defaults-file',
+      '--defaults-extra-file', '--defaults-group-suffix',
+      '--ssl-cert', '--ssl-key', '--ssl-capath', '--ssl-cipher',
+      '--pager', '--protocol', '--connect-timeout',
+      '--plugin-dir', '--default-auth'
     ]);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
@@ -1765,8 +1781,12 @@ function doesSqlClientExecuteStdin(segment) {
     let hasStdinFile = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '-Q' || a === '-q') {
+      if (a === '-Q') {
         hasExplicitExec = true;
+        i += 1;
+        continue;
+      }
+      if (a === '-q') {
         i += 1;
         continue;
       }
@@ -1777,8 +1797,11 @@ function doesSqlClientExecuteStdin(segment) {
         i += 1;
         continue;
       }
-      if (a.startsWith('-Q') || a.startsWith('-q')) {
+      if (a.startsWith('-Q') && a.length > 2) {
         hasExplicitExec = true;
+        continue;
+      }
+      if (a.startsWith('-q') && a.length > 2) {
         continue;
       }
       if (a.startsWith('-i') && a.length > 2) {
@@ -1822,10 +1845,19 @@ function doesSqlClientExecuteStdin(segment) {
     return hasStdinFile || !hasExplicitExec;
   }
   if (bin === 'bq' && args[0]?.toLowerCase() === 'query') {
+    const bqValueFlags = new Set([
+      '--format', '--project_id', '--dataset_id', '--location', '--max_rows',
+      '--destination_table', '--destination_schema', '--parameter', '--label',
+      '--job_id', '--maximum_bytes_billed', '--priority',
+      '--external_table_definition', '--clustering_fields',
+      '--time_partitioning_field', '--time_partitioning_type',
+      '--time_partitioning_expiration', '--start_row',
+      '--apilog', '--credential_file', '--service_account'
+    ]);
     for (let i = 1; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
-      if (a === '--format') {
+      if (bqValueFlags.has(a)) {
         i += 1;
         continue;
       }
@@ -1870,6 +1902,7 @@ function reconstructPrintfStdoutWithMeta(format, fmtArgs) {
   let out = '';
   let argIdx = 0;
   let iterations = 0;
+  let droppedContent = false;
   const MAX_ITERATIONS = 128;
   do {
     iterations += 1;
@@ -1902,7 +1935,7 @@ function reconstructPrintfStdoutWithMeta(format, fmtArgs) {
       }
       if (ch === '%' && i + 1 < format.length) {
         const rest = format.slice(i);
-        const m = rest.match(/^%([-+ #0]*\d*(?:\.\d+)?)([sbdioxXfFeEgGc%])/);
+        const m = rest.match(/^%([-+ #0]*\d*(?:\.\d+)?)([sbdiuoxXfFeEgGc%])/);
         if (m) {
           const spec = m[2];
           i += m[0].length;
@@ -1915,10 +1948,17 @@ function reconstructPrintfStdoutWithMeta(format, fmtArgs) {
           if (spec === 'b') {
             const dec = decodeShellEscapes(rawArg, true);
             out += dec.text;
-            if (dec.stopped) return { text: out, hasUnconsumedArgs: argIdx < fmtArgs.length };
+            if (dec.stopped) return { text: out, hasUnconsumedArgs: true };
           } else if (spec === 'd' || spec === 'i' || spec === 'u') {
+            if (!/^\s*[+-]?\d+\s*$/.test(String(rawArg))) {
+              droppedContent = true;
+            }
             const parsed = Number.parseInt(String(rawArg), 10);
             out += Number.isFinite(parsed) ? String(parsed) : '0';
+          } else if (spec === 'c') {
+            const sArg = String(rawArg);
+            if (sArg.length > 1) droppedContent = true;
+            out += sArg.slice(0, 1);
           } else {
             out += String(rawArg);
           }
@@ -1930,7 +1970,7 @@ function reconstructPrintfStdoutWithMeta(format, fmtArgs) {
     }
     if (argIdx === startArgIdx) break;
   } while (argIdx < fmtArgs.length && iterations < MAX_ITERATIONS);
-  return { text: out, hasUnconsumedArgs: argIdx < fmtArgs.length };
+  return { text: out, hasUnconsumedArgs: droppedContent || argIdx < fmtArgs.length };
 }
 
 function extractPipedStdinPayloadWithMeta(prevRec) {
@@ -1969,8 +2009,8 @@ function extractPipedStdinPayloadWithMeta(prevRec) {
       break;
     }
     const joined = words.slice(argStart).map((w) => unquoteShellWord(w.raw)).join(' ');
-    const out = interpretEscapes ? decodeShellEscapes(joined, true).text : joined;
-    return { payloads: out.trim() ? [out] : [], hasUnconsumedArgs: false };
+    const decoded = interpretEscapes ? decodeShellEscapes(joined, true) : { text: joined, stopped: false };
+    return { payloads: decoded.text.trim() ? [decoded.text] : [], hasUnconsumedArgs: Boolean(decoded.stopped) };
   }
   if (bin === 'printf') {
     let argStart = 1;
@@ -2334,6 +2374,11 @@ const SQL_CLAUSE_BOUNDARY_WORDS = new Set([
 
 const SQL_COMPARISON_OR_EXPR_OPS = new Set(['=', '<', '>', '!', '+', '-', '/', '%', '&', '|', '^']);
 
+const SQL_EXPR_PREFIX_WORDS = new Set([
+  'where', 'and', 'or', 'not', 'case', 'when', 'then', 'else',
+  'between', 'like', 'ilike', 'glob', 'in', 'is', 'having'
+]);
+
 function isSqlPredicateKeywordAfter(tokens, pos, tailEnd) {
   const t = pos < tailEnd ? tokens[pos] : null;
   if (!t || t.kind !== 'word') return false;
@@ -2355,7 +2400,7 @@ function isSqlPredicateKeywordAfter(tokens, pos, tailEnd) {
     if (
       t2
       && t2.kind === 'word'
-      && (t2.lower === 'in' || t2.lower === 'like' || t2.lower === 'between' || t2.lower === 'glob')
+      && (t2.lower === 'in' || t2.lower === 'like' || t2.lower === 'between' || t2.lower === 'glob' || t2.lower === 'null')
     ) {
       return true;
     }
@@ -2427,6 +2472,12 @@ function isSqlClauseBoundaryToken(tokens, idx, tailEnd) {
     return false;
   }
   if (next) {
+    const prevCanPrecedeColumnExpr = Boolean(
+      prev
+      && (prev.kind === 'op'
+        || (prev.kind === 'punct' && (prev.text === '(' || prev.text === ','))
+        || (prev.kind === 'word' && SQL_EXPR_PREFIX_WORDS.has(prev.lower)))
+    );
     if (next.kind === 'op' && SQL_COMPARISON_OR_EXPR_OPS.has(next.text)) {
       const isSignedClauseOperand =
         (kw === 'limit' || kw === 'offset' || kw === 'fetch')
@@ -2434,6 +2485,7 @@ function isSqlClauseBoundaryToken(tokens, idx, tailEnd) {
         && (() => {
           const afterOperandIdx = advanceSqlOperandEnd(tokens, idx + 2, tailEnd);
           if (afterOperandIdx < 0) return false;
+          if (!prevCanPrecedeColumnExpr) return true;
           const next3 = afterOperandIdx < tailEnd ? tokens[afterOperandIdx] : null;
           if (!next3) return true;
           if (next3.kind === 'op' && (SQL_COMPARISON_OR_EXPR_OPS.has(next3.text) || next3.text === '*')) {
@@ -3862,6 +3914,9 @@ const PRISM_TEMPLATE_RECIPIENT_KEYS = new Set([
 const PRISM_ENDPOINT_SUFFIX_RE = /(?:^|_)(?:urls?|uris?|endpoints?|webhooks?)$|(?:urls?|uris?|endpoints?|webhooks?)$/;
 const PRISM_RECIPIENT_SUFFIX_RE =
   /(?:^|_)(?:emails?|address(?:es)?|recipients?|forward_to|send_to|deliver_to)$|(?:emails?|address(?:es)?|recipients?)$/;
+const PRISM_RECIPIENT_LIST_RE = /(?:^|_)(?:to|cc|bcc|recipients?)_?list$/;
+const PRISM_FORWARD_RECIPIENT_RE =
+  /(?:^|_)(?:forward|send|deliver)_?to(?:_?(?:emails?|address(?:es)?))?$/;
 const PRISM_SENDER_KEY_RE =
   /^(?:from|sender|reply_?to|return_?path)(?:$|_?(?:emails?|mail(?:box(?:es)?)?|display_?names?|names?|domains?|hosts?|ids?|users?)(?:_?(?:address(?:es)?|emails?|names?|ids?))?|_?address(?:es)?|_?list)$/i;
 
@@ -3874,7 +3929,9 @@ function isPrismSenderKey(key) {
 }
 
 const PRISM_SENDER_LIST_BENIGN_LEAF_KEYS = new Set([
-  'email', 'address', 'name', 'display_name', 'displayname'
+  'email', 'email_address', 'emailaddress',
+  'address', 'mailbox', 'contact',
+  'name', 'display_name', 'displayname'
 ]);
 
 function isPrismSenderListKey(key) {
@@ -3891,7 +3948,7 @@ function isPrismTemplateDeliveryEndpointKey(keyLower) {
   const norm = String(keyLower ?? '').replace(/-/g, '_');
   return (
     PRISM_TEMPLATE_DELIVERY_ENDPOINT_KEYS.has(norm)
-    || /(?:^|_)(?:webhook|callback|api|request|target)_?(?:urls?|uris?|endpoints?)$|(?:^|_)endpoint_?urls?$/.test(norm)
+    || /(?:^|_)(?:webhook|callback|api|request|target|endpoint|destination)_?(?:urls?|uris?|endpoints?)$/.test(norm)
   );
 }
 
@@ -3900,7 +3957,8 @@ function isPrismTemplateRecipientKey(keyLower) {
   if (isPrismSenderKey(norm)) return false;
   return (
     PRISM_TEMPLATE_RECIPIENT_KEYS.has(norm)
-    || /(?:^|_)(?:to|cc|bcc|recipient)_?list$|(?:^|_)(?:forward|send|deliver)_to_?emails?s?$/.test(norm)
+    || PRISM_RECIPIENT_LIST_RE.test(norm)
+    || PRISM_FORWARD_RECIPIENT_RE.test(norm)
   );
 }
 
@@ -3915,11 +3973,15 @@ function isPrismEndpointKey(keyLower) {
 }
 
 function isPrismRecipientKey(keyLower) {
+  const norm = String(keyLower ?? '').replace(/-/g, '_');
+  if (isPrismSenderKey(norm)) return false;
   return (
-    PRISM_RECIPIENT_KEYS.has(keyLower)
-    || PRISM_ENDPOINT_KEYS.has(keyLower)
-    || PRISM_ENDPOINT_SUFFIX_RE.test(keyLower)
-    || PRISM_RECIPIENT_SUFFIX_RE.test(keyLower)
+    PRISM_RECIPIENT_KEYS.has(norm)
+    || PRISM_ENDPOINT_KEYS.has(norm)
+    || PRISM_ENDPOINT_SUFFIX_RE.test(norm)
+    || PRISM_RECIPIENT_SUFFIX_RE.test(norm)
+    || PRISM_RECIPIENT_LIST_RE.test(norm)
+    || PRISM_FORWARD_RECIPIENT_RE.test(norm)
   );
 }
 
@@ -3935,7 +3997,15 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
 
   if (args && typeof args === 'object' && !Array.isArray(args)) {
     const seen = new WeakSet();
-    const walk = (node, keyHint, depth, inDestContext = false, inTemplateContent = false, inSenderList = false) => {
+    const walk = (
+      node,
+      keyHint,
+      depth,
+      inDestContext = false,
+      inTemplateContent = false,
+      inSenderList = false,
+      inEndpointContext = false
+    ) => {
       if (depth > 12 || node === null || node === undefined) return;
       const keyLower = String(keyHint ?? '').toLowerCase();
       if (typeof node === 'string') {
@@ -3988,30 +4058,40 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
       seen.add(node);
       if (Array.isArray(node)) {
         for (let i = 0; i < node.length; i += 1) {
-          walk(node[i], keyHint, depth + 1, inDestContext, inTemplateContent, inSenderList);
+          walk(node[i], keyHint, depth + 1, inDestContext, inTemplateContent, inSenderList, inEndpointContext);
         }
         return;
       }
+      const keyNorm = keyLower.replace(/-/g, '_');
+      const isBenignSenderContactWrapper =
+        inSenderList && !inDestContext && PRISM_SENDER_LIST_BENIGN_LEAF_KEYS.has(keyNorm);
       const nextInTemplate = inTemplateContent || isPrismTemplateContentKey(keyHint);
-      const nextInDest = nextInTemplate
-        ? (inDestContext || isPrismTemplateDeliveryEndpointKey(keyLower) || isPrismTemplateRecipientKey(keyLower))
-        : (inDestContext || isPrismEndpointKey(keyLower) || isPrismRecipientKey(keyLower));
+      const keyIsEndpoint = nextInTemplate
+        ? isPrismTemplateDeliveryEndpointKey(keyLower)
+        : isPrismEndpointKey(keyLower);
+      const keyIsRecipient = isBenignSenderContactWrapper
+        ? false
+        : (nextInTemplate
+          ? (isPrismTemplateDeliveryEndpointKey(keyLower) || isPrismTemplateRecipientKey(keyLower))
+          : (isPrismEndpointKey(keyLower) || isPrismRecipientKey(keyLower)));
+      const nextInEndpoint = inEndpointContext || keyIsEndpoint;
+      const nextInDest = inDestContext || keyIsRecipient;
       for (const [k, v] of Object.entries(node)) {
         if (isPrismBodyTextKey(k)) continue;
         if (isPrismSenderKey(k)) {
           if (isPrismSenderListKey(k) && v && typeof v === 'object') {
             const childInTemplate = nextInTemplate || isPrismTemplateContentKey(k);
-            walk(v, k, depth + 1, false, childInTemplate, true);
+            walk(v, k, depth + 1, nextInDest, childInTemplate, true, nextInEndpoint);
           }
           continue;
         }
         const childIsTemplateKey = isPrismTemplateContentKey(k);
         const childInTemplate = nextInTemplate || childIsTemplateKey;
-        const childInDest = childIsTemplateKey && !inTemplateContent ? false : nextInDest;
-        walk(v, k, depth + 1, childInDest, childInTemplate, inSenderList);
+        const childInDest = childIsTemplateKey && !nextInEndpoint ? false : nextInDest;
+        walk(v, k, depth + 1, childInDest, childInTemplate, inSenderList, nextInEndpoint);
       }
     };
-    walk(args, '', 0, false, false, false);
+    walk(args, '', 0, false, false, false, false);
   } else if (fallbackLiteralJson) {
     if (SHELL_OUTBOUND_EXFIL_RE.test(fallbackLiteralJson)) {
       hasShellExfil = true;

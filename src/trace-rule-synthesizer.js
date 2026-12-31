@@ -811,6 +811,18 @@ function hasShellFileRedirect(command) {
   let atLineStart = true;
   let atCmdStart = true;
 
+  const isUnescapedCommentBoundary = (idx, startBound) => {
+    if (idx <= startBound) return true;
+    if (!/[\s;&|()<>\n]/.test(src[idx - 1] || '')) return false;
+    let bs = 0;
+    let k = idx - 2;
+    while (k >= startBound && src[k] === '\\') {
+      bs += 1;
+      k -= 1;
+    }
+    return bs % 2 === 0;
+  };
+
   const findMatchingParen = (startIdx) => {
     let p = startIdx;
     let depth = 1;
@@ -858,7 +870,7 @@ function hasShellFileRedirect(command) {
       }
       if (
         c === '#'
-        && (p === startIdx || /[\s;&|()<>\n]/.test(src[p - 1]))
+        && isUnescapedCommentBoundary(p, startIdx)
       ) {
         while (p < n && src[p] !== '\n') p += 1;
         continue;
@@ -1099,7 +1111,7 @@ function hasShellFileRedirect(command) {
       atCmdStart = false;
       continue;
     }
-    if (ch === '#' && (atLineStart || atCmdStart || /[\s;&|()<>\n]/.test(src[i - 1] || ''))) {
+    if (ch === '#' && (atLineStart || atCmdStart || isUnescapedCommentBoundary(i, 0))) {
       while (i < n && src[i] !== '\n') i += 1;
       continue;
     }
@@ -1124,20 +1136,17 @@ function hasShellFileRedirect(command) {
       && src[i + 1] === '('
       && (atCmdStart || (() => {
         let p = i - 1;
-        let sawWs = false;
         while (p >= 0 && (src[p] === ' ' || src[p] === '\t' || src[p] === '\r')) {
-          sawWs = true;
           p -= 1;
         }
         if (p < 0) return false;
         if (src[p] === '!' || src[p] === '{') {
           return p === 0 || /[\s;|&{(]/.test(src[p - 1]);
         }
-        if (!sawWs) return false;
         const end = p + 1;
         while (p >= 0 && /[a-z0-9_]/i.test(src[p])) p -= 1;
         const word = src.slice(p + 1, end);
-        if (!/^(?:if|elif|while|until|then|do|else)$/.test(word)) return false;
+        if (!/^(?:if|elif|while|until|then|do|else|for)$/.test(word)) return false;
         return p < 0 || /[\s;|&{(]/.test(src[p]);
       })())
     ) {

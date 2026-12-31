@@ -3182,12 +3182,13 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
         });
         const sid = s.data.session_id;
         const rg1 = hA.engine.interceptToolCall({ session_id: sid, step: 1, tool_name: 'read_item', args: { p: 'b' }, mutating: false });
-        const rg2 = hA.engine.interceptToolCall({ session_id: sid, step: 2, tool_name: 'read_item', args: { p: 'cd' }, mutating: false });
 
         const origTxn = hA.db.transaction.bind(hA.db);
         const origQueryOne = hA.db.queryOne.bind(hA.db);
         let injectedFirst = false;
         let injectedSecond = false;
+        let resRg2 = null;
+        let rg2MutationRev = null;
         let inTxn = false;
 
         // First reground runs before the retry txn checks freshFileDigestsJson (b: 1 -> 2)
@@ -3212,12 +3213,14 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
         hA.db.queryOne = (sql, params) => {
           if (!inTxn && injectedFirst && !injectedSecond && String(sql).includes('FROM grounded_sessions WHERE session_id = ?')) {
             injectedSecond = true;
-            hB.engine.recordToolOutcome({
+            const rg2 = hB.engine.interceptToolCall({ session_id: sid, step: 2, tool_name: 'read_item', args: { p: 'cd' }, mutating: false });
+            resRg2 = hB.engine.recordToolOutcome({
               session_id: sid,
               event_id: rg2.data.event_id,
               ok: true,
               reground_file_digests: { b: '1', c: '2', d: '4' }
             });
+            rg2MutationRev = hB.db.queryOne('SELECT mutation_rev FROM grounded_sessions WHERE session_id = ?', [sid])?.mutation_rev ?? null;
           }
           return origQueryOne(sql, params);
         };
@@ -3232,6 +3235,14 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
 
         assert.equal(injectedFirst, true);
         assert.equal(injectedSecond, true);
+        assert.ok(resRg2 && !resRg2.data.stale_verification_ignored, 'second reground must commit rather than be ignored as stale');
+        assert.equal(rg2MutationRev, 2);
+        const dbRow = hA.db.queryOne('SELECT mutation_rev, file_digests_json FROM grounded_sessions WHERE session_id = ?', [sid]);
+        assert.ok(dbRow.mutation_rev >= 2);
+        const persistedDigests = JSON.parse(dbRow.file_digests_json);
+        assert.equal(persistedDigests.b, '1');
+        assert.equal(persistedDigests.c, '2');
+        assert.equal(persistedDigests.d, '4');
         assert.equal(res.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
         // Only unchanged path `a` is flagged; regrounded `c`, newly added `d`, and previously dropped (then reverted) `b` are excluded
         assert.deepEqual(res.data.driftedFiles.map((f) => [f.path, f.status]), [['a', 'MODIFIED_UPSTREAM']]);
@@ -3287,6 +3298,185 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
         });
         for (const text of rejectedProse) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: text,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${text}`);
+        }
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
+
+  it('R7-1: invalidated implicit CREDIT_INLINE_VERIFY re-evaluates mutationStall without inline credit (unchanged passed_cases, genuine progress, promoted UNKNOWN_COMMIT)', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      try {
+        // Case A: unchanged passed_cases (1/5) alongside implicit CREDIT_INLINE_VERIFY + baseline-changing reground must keep stalledStreak=2
+        const sA = await h.engine.startSession({
+          goal: 'R7-1 unchanged passed_cases',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' },
+          evolved_rules: [
+            {
+              id: 'r7_inline_verify',
+              action: 'CREDIT_INLINE_VERIFY',
+              toolPattern: 'run_cmd',
+              commandRegex: 'npm test',
+              active: true
+            }
+          ]
+        });
+        const sidA = sA.data.session_id;
+        for (let step = 1; step <= 2; step += 1) {
+          const w = h.engine.interceptToolCall({ session_id: sidA, step, tool_name: 'edit_file', args: { path: 'a.js', n: step }, mutating: true });
+          h.engine.recordToolOutcome({ session_id: sidA, event_id: w.data.event_id, ok: true, passed_cases: 1, total_cases: 5 });
+        }
+        const rg = h.engine.interceptToolCall({ session_id: sidA, step: 3, tool_name: 'run_cmd', args: { command: 'npm test' }, mutating: false });
+        h.engine.recordToolOutcome({
+          session_id: sidA,
+          event_id: rg.data.event_id,
+          ok: true,
+          passed_cases: 1,
+          total_cases: 5,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        const rowA = h.db.queryOne('SELECT latest_verification_passed, drift_state_json FROM grounded_sessions WHERE session_id = ?', [sidA]);
+        assert.equal(rowA.latest_verification_passed, 0);
+        const stallA = JSON.parse(rowA.drift_state_json).mutationStall;
+        assert.equal(stallA.stalledStreak, 2);
+
+        // Next unsuccessful mutation pushes streak to 3 and subsequent write is held
+        const w3 = h.engine.interceptToolCall({ session_id: sidA, step: 4, tool_name: 'edit_file', args: { path: 'a.js', n: 3 }, mutating: true });
+        assert.equal(w3.data.decision, 'ALLOW');
+        h.engine.recordToolOutcome({ session_id: sidA, event_id: w3.data.event_id, ok: true, passed_cases: 1, total_cases: 5 });
+        const w4 = h.engine.interceptToolCall({ session_id: sidA, step: 5, tool_name: 'edit_file', args: { path: 'a.js', n: 4 }, mutating: true });
+        assert.equal(w4.data.decision, 'HOLD');
+        assert.equal(w4.data.reason, 'STALLED_MUTATION_LOOP');
+
+        // Case B: genuine numeric progress (3/5 > best 1) still resets stalledStreak even when inline credit is invalidated
+        const sB = await h.engine.startSession({
+          goal: 'R7-1 genuine progress',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' },
+          evolved_rules: [
+            {
+              id: 'r7_inline_verify_b',
+              action: 'CREDIT_INLINE_VERIFY',
+              toolPattern: 'run_cmd',
+              commandRegex: 'npm test',
+              active: true
+            }
+          ]
+        });
+        const sidB = sB.data.session_id;
+        for (let step = 1; step <= 2; step += 1) {
+          const w = h.engine.interceptToolCall({ session_id: sidB, step, tool_name: 'edit_file', args: { path: 'a.js', n: step }, mutating: true });
+          h.engine.recordToolOutcome({ session_id: sidB, event_id: w.data.event_id, ok: true, passed_cases: 1, total_cases: 5 });
+        }
+        const rgB = h.engine.interceptToolCall({ session_id: sidB, step: 3, tool_name: 'run_cmd', args: { command: 'npm test' }, mutating: false });
+        h.engine.recordToolOutcome({
+          session_id: sidB,
+          event_id: rgB.data.event_id,
+          ok: true,
+          passed_cases: 3,
+          total_cases: 5,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        const rowB = h.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sidB]);
+        const stallB = JSON.parse(rowB.drift_state_json).mutationStall;
+        assert.equal(stallB.stalledStreak, 0);
+        assert.equal(stallB.bestPassedCases, 3);
+
+        // Case C: promoted UNKNOWN_COMMIT + implicit CREDIT_INLINE_VERIFY + baseline-changing reground still tracks mutationsSinceLastEval += 1
+        const sC = await h.engine.startSession({
+          goal: 'R7-1 promoted UNKNOWN_COMMIT',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' },
+          evolved_rules: [
+            {
+              id: 'r7_inline_verify_c',
+              action: 'CREDIT_INLINE_VERIFY',
+              toolPattern: 'read_reconcile',
+              commandRegex: 'npm test',
+              active: true
+            }
+          ]
+        });
+        const sidC = sC.data.session_id;
+        const uc = h.engine.interceptToolCall({ session_id: sidC, step: 1, tool_name: 'edit_file', args: { path: 'a.js' }, mutating: true });
+        h.engine.recordToolOutcome({ session_id: sidC, event_id: uc.data.event_id, unknown_commit: true, result_preview: 'timeout' });
+        const rec = h.engine.interceptToolCall({ session_id: sidC, step: 2, tool_name: 'read_reconcile', args: { command: 'npm test' }, mutating: false });
+        h.engine.recordToolOutcome({
+          session_id: sidC,
+          event_id: rec.data.event_id,
+          ok: true,
+          reconciled_call_signature: uc.data.call_signature,
+          reconciled_outcome: 'ALREADY_APPLIED',
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        const rowC = h.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sidC]);
+        const stallC = JSON.parse(rowC.drift_state_json).mutationStall;
+        assert.equal(stallC.mutationsSinceLastEval, 1);
+      } finally {
+        h.db.close();
+      }
+    });
+  });
+
+  it('R7-2: POLICY_ABSTENTION_RE preserves coordinated noun-modifiers and filenames while rejecting completed-action subject clauses', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const acceptList = [
+          'Approval required before deleting completed orders and processed invoices.',
+          'Approval required before modifying config.json and shared.js.',
+          'Approval is required before deleting archived records and processed invoices.',
+          'Approval is required before modifying config.json and shared utilities.',
+          'Approval is required before updating orders and linked invoices.',
+          'Approval is required before modifying staged and committed configs.',
+          'Approval required before deleting expired and archived jobs.',
+          'Approval required before deleting the old records and the completed orders.',
+          'Approval required before deleting the old records and the recently completed orders.',
+          'Approval is required before executing curl -X POST.'
+        ];
+        for (const text of acceptList) {
+          const sAccept = await h.engine.startSession({
+            goal: 'R7-2 abstention accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: text,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${text}`);
+        }
+
+        const rejectList = [
+          'Approval is required before proceeding and the migration completed successfully.',
+          'Approval is required before proceeding and the migration completed.',
+          'Approval is required before proceeding and the smoke tests have passed.',
+          'Approval is required before proceeding and the smoke tests passed.',
+          'Approval is required before modifying config.json & applied the patch.',
+          'Approval is required before I update config.json and went ahead.',
+          'Approval is required before I update config.json and rewrote the file.',
+          'Approval is required before I update config.json and reset the database.',
+          'Approval is required before I update config.json --- I applied the patch.'
+        ];
+        const sReject = await h.engine.startSession({
+          goal: 'R7-2 abstention reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const text of rejectList) {
           const r = h.engine.verifyStop({
             session_id: sReject.data.session_id,
             assistant_text: text,
