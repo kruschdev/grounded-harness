@@ -440,6 +440,10 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
         max: isLookaround ? 0 : q.max,
         hasRepeat: !isLookaround && (q.isRepeat || groupHasInnerRepeat),
         hasAlternation: inner.hasAlternation || inner.branches.length > 1,
+        innerBranch:
+          !isLookaround && inner.branches.length === 1 && !inner.hasAlternation && q.max === 1
+            ? inner.branches[0]
+            : null,
         dangerous: groupDangerous
       });
       continue;
@@ -550,40 +554,108 @@ function isBroadUnboundedWildcard(item) {
   if (item.isDot) return true;
   if (item.kind === 'charclass') {
     const ranges = item.ranges || [];
-    if (item.negated && ranges.length === 0) return true;
-    if (!item.negated) {
-      const hasShorthand = (code) => ranges.some((r) => r.type === 'shorthand' && r.code === code);
+    if (item.negated) {
+      if (ranges.length === 0) return true;
       if (
-        (hasShorthand('s') && hasShorthand('S'))
-        || (hasShorthand('w') && hasShorthand('W'))
-        || (hasShorthand('d') && hasShorthand('D'))
+        !item.hasUnknownEscape
+        && classMatchesChar(item, ' ')
+        && (classMatchesChar(item, 'a') || classMatchesChar(item, 'b'))
+        && (classMatchesChar(item, '0') || classMatchesChar(item, '1'))
+        && (classMatchesChar(item, '!') || classMatchesChar(item, '@'))
       ) {
         return true;
       }
+      return false;
+    }
+    const hasShorthand = (code) => ranges.some((r) => r.type === 'shorthand' && r.code === code);
+    if (
+      (hasShorthand('s') && hasShorthand('S'))
+      || (hasShorthand('w') && hasShorthand('W'))
+      || (hasShorthand('d') && hasShorthand('D'))
+    ) {
+      return true;
     }
   }
   return false;
 }
 
+function flattenSingleBranchGroups(branch, out = []) {
+  for (const it of branch || []) {
+    if (!it) continue;
+    if (it.kind === 'group' && Array.isArray(it.innerBranch)) {
+      flattenSingleBranchGroups(it.innerBranch, out);
+    } else {
+      out.push(it);
+    }
+  }
+  return out;
+}
+
+function isRepeatableWildcardAtom(it) {
+  if (!it || !it.consumes || it.max !== Number.POSITIVE_INFINITY) return false;
+  if (isBroadUnboundedWildcard(it)) return true;
+  if (it.kind === 'escape' && /[sSdDwW]/.test(it.shorthand || '')) return true;
+  if (it.kind === 'charclass' && it.negated) return true;
+  return false;
+}
+
+// 5-bit representative class mask: 0=digit, 1=alpha, 2=punct, 3=hws, 4=newline
+function getWildcardClassMask(it) {
+  const ALL = 0b11111;
+  if (isBroadUnboundedWildcard(it)) return ALL;
+  if (it.kind === 'escape') {
+    switch (it.shorthand) {
+      case 's': return 0b11000;
+      case 'S': return 0b00111;
+      case 'w': return 0b00011;
+      case 'W': return 0b11100;
+      case 'd': return 0b00001;
+      case 'D': return 0b11110;
+      default: return ALL;
+    }
+  }
+  if (it.kind === 'charclass' && !it.hasUnknownEscape) {
+    let mask = 0;
+    if (classMatchesChar(it, '0') || classMatchesChar(it, '9')) mask |= 1;
+    if (classMatchesChar(it, 'a') || classMatchesChar(it, 'Z') || classMatchesChar(it, '_')) mask |= 2;
+    if (classMatchesChar(it, '!') || classMatchesChar(it, '-') || classMatchesChar(it, '.')) mask |= 4;
+    if (classMatchesChar(it, ' ') || classMatchesChar(it, '\t')) mask |= 8;
+    if (classMatchesChar(it, '\n') || classMatchesChar(it, '\r')) mask |= 16;
+    return mask === 0 ? ALL : mask;
+  }
+  return ALL;
+}
+
 function hasOverlappingUnboundedWildcards(branches) {
   for (const br of branches || []) {
     if (!Array.isArray(br)) continue;
+    const flat = flattenSingleBranchGroups(br);
     let broadWildcardCount = 0;
-    let adjacentUnboundedRepeatRun = 0;
-    for (const it of br) {
+    /** @type {Map<number, number>} */
+    let activeMasks = new Map();
+    for (const it of flat) {
       if (!it || !it.consumes) continue;
       if (isBroadUnboundedWildcard(it)) {
         broadWildcardCount += 1;
         if (broadWildcardCount >= 3) return true;
       }
-      if (
-        it.max === Number.POSITIVE_INFINITY
-        && (isBroadUnboundedWildcard(it) || (it.kind === 'escape' && /[sSdDwW]/.test(it.shorthand || '')))
-      ) {
-        adjacentUnboundedRepeatRun += 1;
-        if (adjacentUnboundedRepeatRun >= 3) return true;
+      if (isRepeatableWildcardAtom(it)) {
+        const mask = getWildcardClassMask(it);
+        let bestCount = 1;
+        for (const [prevMask, prevCount] of activeMasks.entries()) {
+          if ((prevMask & mask) !== 0) {
+            bestCount = Math.max(bestCount, prevCount + 1);
+          }
+        }
+        if (bestCount >= 3) return true;
+        if (it.min >= 1) {
+          activeMasks = new Map([[mask, bestCount]]);
+        } else {
+          const prevForMask = activeMasks.get(mask) || 0;
+          if (bestCount > prevForMask) activeMasks.set(mask, bestCount);
+        }
       } else if (it.min >= 1) {
-        adjacentUnboundedRepeatRun = 0;
+        activeMasks.clear();
       }
     }
   }
@@ -652,10 +724,11 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     id: 'GH-EVO-03',
     action: SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
+    commandFlags: '',
     commandRegex:
-      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?!(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)|python3?\\s+-m\\s+(?:pytest|unittest)|node\\s+--test|npm\\s+(?:run\\s+)?test)\\b[^\\n;|&]*\\s(?:--version|--help|--collect-only|--co|-V|-h)(?:\\s|$))(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test(?=\\s|$)|npm\\s+(?:run\\s+)?test(?=\\s|$)|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
+      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?!(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)|python3?\\s+-m\\s+(?:pytest|unittest)|node\\s+--test|npm\\s+(?:run\\s+)?test)\\b[^\\n;|&]*\\s(?:--version|--help|--collect-only|--co|-V|-h)(?:\\s|[;|&]|$))(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test(?=\\s|$)|npm\\s+(?:run\\s+)?test(?=\\s|$)|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
-      '(?:writeFile(?:Sync)?\\s*\\(|(?:appendFile|unlink|rm|rename|copyFile)Sync|shutil\\.|\\.unlink\\s*\\(|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*\\s-i\\b|\\bperl\\s+-[pi]|(?:&&|\\|\\||[;|\\n])\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\s;&|<>]+[\'"]|[\\w./-]+)(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*(?:\\s*(?:$|&&|\\|\\||[&;|\\n#])))',
+      '(?:(?:writeFile|appendFile|unlink|rm|rename|copyFile)(?:Sync)?\\s*\\(|shutil\\.|\\.unlink\\s*\\(|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*(?:\\s-i\\b|--in-place\\b)|\\bperl\\s+-[pi]|[;&|\\n]\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\n;&|<>]+[\'"]|[\\w./-]+)(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*(?:\\s*(?:$|[&;|\\n#])))',
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
       'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
@@ -739,7 +812,8 @@ export function compileExecutableRules(rules = []) {
       rawRule.toolPattern || '^(?:bash|sh|shell|run_command|exec)$',
       'i'
     );
-    const cmdCheck = compileSafeRuleRegex(rawRule.commandRegex || '', 'i');
+    const cmdFlags = typeof rawRule.commandFlags === 'string' ? rawRule.commandFlags : 'i';
+    const cmdCheck = compileSafeRuleRegex(rawRule.commandRegex || '', cmdFlags);
     if (!toolCheck.ok || !cmdCheck.ok) continue;
 
     let excludeRe = null;
@@ -790,7 +864,7 @@ function parseObservationOutput(text = '') {
  * @returns {Array<{ step: number, command: string, returncode: number|null, outputPreview: string, assistantText: string }>}
  */
 function hasRecognizableObservationMarkup(text = '') {
-  return /<\s*(?:returncode|output)\b/i.test(String(text ?? ''));
+  return /^\s*<\s*(?:returncode|output)\b[^>]*>/i.test(String(text ?? ''));
 }
 
 export function extractShellCommandsFromTrajectory(trajData) {
@@ -1064,11 +1138,14 @@ function addCorpusEntry(map, tool, command) {
   }
 }
 
-export function mineFailureTrajectories({
-  resultsPaths = [],
-  rows = [],
-  trajDirs = []
-} = {}) {
+function mineFailureTrajectoriesImpl(
+  {
+    resultsPaths = [],
+    rows = [],
+    trajDirs = []
+  } = {},
+  selectedTrajPaths = null
+) {
   const allRows = Array.isArray(rows) ? [...rows] : [];
 
   for (const filePath of resultsPaths) {
@@ -1112,6 +1189,7 @@ export function mineFailureTrajectories({
     let steps = [];
     let hydratedFromFile = false;
     if (trajPath) {
+      if (selectedTrajPaths) selectedTrajPaths.add(trajPath);
       try {
         const trajJson = JSON.parse(fs.readFileSync(trajPath, 'utf8'));
         steps = extractShellCommandsFromTrajectory(trajJson);
@@ -1196,6 +1274,10 @@ export function mineFailureTrajectories({
       failingCommandCorpus: Array.from(failingCommandMap.values())
     }
   );
+}
+
+export function mineFailureTrajectories(options = {}) {
+  return mineFailureTrajectoriesImpl(options, null);
 }
 
 /**
@@ -1687,15 +1769,21 @@ export async function synthesizeRulesWithTeacher(miningData, options = {}) {
 function canonicalizeTargetPath(rawPath) {
   const trimmed = String(rawPath ?? '').trim();
   if (!trimmed) return '';
-  const resolved = path.resolve(trimmed);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
+  let current = path.resolve(trimmed);
+  const missingSegments = [];
+  while (true) {
     try {
-      const realParent = fs.realpathSync(path.dirname(resolved));
-      return path.join(realParent, path.basename(resolved));
+      const real = fs.realpathSync(current);
+      return missingSegments.length > 0
+        ? path.join(real, ...missingSegments.reverse())
+        : real;
     } catch {
-      return resolved;
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(trimmed);
+      }
+      missingSegments.push(path.basename(current));
+      current = parent;
     }
   }
 }
@@ -1705,13 +1793,12 @@ export async function evolveRulesFromTraces(options = {}) {
     options.outputPath ? { label: 'outputPath', raw: String(options.outputPath) } : null,
     options.htmlProbePath ? { label: 'htmlProbePath', raw: String(options.htmlProbePath) } : null
   ].filter(Boolean);
+  const resolvedOutputs = rawOutputs.map((entry) => ({
+    ...entry,
+    canon: canonicalizeTargetPath(entry.raw)
+  }));
 
-  if (rawOutputs.length > 0) {
-    const resolvedOutputs = rawOutputs.map((entry) => ({
-      ...entry,
-      canon: canonicalizeTargetPath(entry.raw)
-    }));
-
+  if (resolvedOutputs.length > 0) {
     // Reject output-to-output collisions (e.g. outputPath: "report.json" vs htmlProbePath: "./report.json")
     for (let i = 0; i < resolvedOutputs.length; i += 1) {
       for (let j = i + 1; j < resolvedOutputs.length; j += 1) {
@@ -1760,13 +1847,37 @@ export async function evolveRulesFromTraces(options = {}) {
     }
   }
 
-  const mined = mineFailureTrajectories({
-    resultsPaths: options.resultsPaths || [],
-    rows: options.rows || [],
-    trajDirs: options.trajDirs || []
-  });
+  const selectedTrajPaths = new Set();
+  const mined = mineFailureTrajectoriesImpl(
+    {
+      resultsPaths: options.resultsPaths || [],
+      rows: options.rows || [],
+      trajDirs: options.trajDirs || []
+    },
+    selectedTrajPaths
+  );
   if (!mined.ok) {
     return mined;
+  }
+
+  if (resolvedOutputs.length > 0 && selectedTrajPaths.size > 0) {
+    for (const out of resolvedOutputs) {
+      for (const tp of selectedTrajPaths) {
+        const canonTp = canonicalizeTargetPath(tp);
+        if (out.canon && canonTp && out.canon === canonTp) {
+          return errorEnvelope(
+            'OUTPUT_COLLISION',
+            `Output destination "${out.label}" ("${out.raw}") collides with selected trajectory input "${tp}" at "${out.canon}". Refusing to overwrite input.`,
+            {
+              [out.label]: out.raw,
+              trajPath: tp,
+              resolvedPath: out.canon
+            },
+            'krusch_evolve_harness_rules'
+          );
+        }
+      }
+    }
   }
 
   const candidatePool = [];

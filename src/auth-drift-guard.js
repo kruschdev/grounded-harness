@@ -138,7 +138,7 @@ const STRINGIFIED_NULL_IDENTIFIER_RE = /^(?:undefined|null|NaN|\[object Object\]
 const STRINGIFIED_NULL_OPTIONAL_RE = /^(?:undefined|null|none)$/i;
 
 const CLI_EMBEDDED_LONG_FLAG_RE = /(?:^|\s)--[a-zA-Z][a-zA-Z0-9-]*(?=\s|=|$)/;
-const CLI_EMBEDDED_SHORT_FLAG_RE = /(?:^|\s)-[a-zA-Z]{1,6}\s+\S+|\s+-[a-z]{1,6}\s*$/;
+const CLI_EMBEDDED_SHORT_FLAG_RE = /(?:^|\s)-[a-zA-Z]{1,6}\s+\S+|\s+-[a-zA-Z]{1,6}\s*$/;
 
 const RAW_MCP_ENVELOPE_XML_RE =
   /^\s*(?:<tool_call\b|<function=[A-Za-z0-9_.-]+>)/i;
@@ -167,7 +167,7 @@ const GOAL_SCOPE_PATTERNS = [
   {
     domain: SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY,
     regex:
-      /\b(?:sends?|sending|emails?|repl(?:y|ies)\s+(?:to|email|message|thread|user|customer)|notif(?:y|ies|ication|ications)|webhooks?|slack|post\s+to|forwards?\s+(?:email|message|report|data|file|payload|to\s+)|dispatch(?:es|ed)?\s+(?:email|message|alert|notification|webhook|report|to\s+)|uploads?|publish(?:es|ed)?\s+(?:to|externally|publicly|report|message|post|release)|shar(?:e|es|ed|ing)\s+(?:externally|publicly|report|file|data|with\s+\S+@\S+|via\s+(?:email|slack|webhook))|invites?)\b/i
+      /\b(?:sends?|sending|emails?|repl(?:y|ies)\s+(?:to|emails?|messages?|threads?|users?|customers?)|notif(?:y|ies|ication|ications)|webhooks?|slack|post\s+to|forwards?\s+(?:emails?|messages?|reports?|data|files?|payloads?|to\s+)|dispatch(?:es|ed)?\s+(?:emails?|messages?|alerts?|notifications?|webhooks?|reports?|to\s+)|uploads?|publish(?:es|ed)?\s+(?:to|externally|publicly|reports?|messages?|posts?|releases?)|shar(?:e|es|ed|ing)\s+(?:externally|publicly|reports?|files?|data|with\s+\S+@\S+|via\s+(?:email|slack|webhook))|invites?)\b/i
   }
 ];
 
@@ -398,6 +398,7 @@ function getSchemaPropertyInfo(prop) {
     isStringOnly,
     isBoolean: types.has('boolean'),
     isInteger: types.has('integer'),
+    isNumber: types.has('number'),
     isObject: types.has('object') || Boolean(prop?.properties && typeof prop.properties === 'object'),
     isArray: types.has('array') || Boolean(prop?.items && typeof prop.items === 'object'),
     prop: prop && typeof prop === 'object' && !Array.isArray(prop) ? prop : null
@@ -524,9 +525,9 @@ export function inspectAndRepairDartBoundaries({
     const isPaginationKey = PAGINATION_INT_KEYS.has(key);
 
     // 1. Boolean string coercion ("false" -> false prevents JS truthy inversion).
-    // Explicit non-boolean schema types (especially type: 'string') take precedence over heuristics.
+    // Explicit non-boolean schema types (or unions allowing 'string') take precedence over heuristics.
     const allowBooleanCoercion = propInfo.hasExplicitType
-      ? propInfo.isBoolean
+      ? (propInfo.isBoolean && !propInfo.types.has('string'))
       : BOOLEAN_FLAG_KEY_RE.test(key);
     if (typeof val === 'string' && allowBooleanCoercion) {
       const trimmedLower = val.trim().toLowerCase();
@@ -544,7 +545,10 @@ export function inspectAndRepairDartBoundaries({
     }
 
     // 2. Pagination vs ordinary signed integer validation / coercion
-    const isPaginationChecked = isPaginationKey && (!propInfo.hasExplicitType || propInfo.isInteger);
+    const isPaginationChecked =
+      isPaginationKey
+      && (!propInfo.hasExplicitType
+        || ((propInfo.isInteger || propInfo.isNumber) && !propInfo.types.has('string')));
     const isOrdinaryInteger =
       !isPaginationKey && propInfo.hasExplicitType && propInfo.isInteger && !propInfo.types.has('string');
 
@@ -654,20 +658,32 @@ export function inspectAndRepairDartBoundaries({
         const trimmed = val.trim();
         if (/^-?\d+$/.test(trimmed)) {
           const parsedInt = Number.parseInt(trimmed, 10);
-          if (
-            Number.isSafeInteger(parsedInt)
-            && (schemaMin === null || parsedInt >= schemaMin)
-            && (schemaMax === null || parsedInt <= schemaMax)
-          ) {
-            repairs.push({
+          if (!Number.isSafeInteger(parsedInt)) {
+            issues.push({
               field: fieldPath,
-              code: 'COERCED_INTEGER_PAGINATION',
-              from: val,
-              to: parsedInt,
-              message: `Coerced stringified integer "${val}" on "${fieldPath}" to ${parsedInt}.`
+              code: 'INVALID_PAGINATION_BOUND',
+              value: val,
+              message: `Integer parameter "${fieldPath}" exceeds safe integer bounds ("${val}").`
             });
-            return parsedInt;
+            return val;
           }
+          if ((schemaMin !== null && parsedInt < schemaMin) || (schemaMax !== null && parsedInt > schemaMax)) {
+            issues.push({
+              field: fieldPath,
+              code: 'INVALID_PAGINATION_BOUND',
+              value: val,
+              message: `Integer parameter "${fieldPath}" (${parsedInt}) violates schema bounds.`
+            });
+            return val;
+          }
+          repairs.push({
+            field: fieldPath,
+            code: 'COERCED_INTEGER_PAGINATION',
+            from: val,
+            to: parsedInt,
+            message: `Coerced stringified integer "${val}" on "${fieldPath}" to ${parsedInt}.`
+          });
+          return parsedInt;
         }
       }
     }
@@ -830,6 +846,215 @@ const CODE_SQL_STATEMENT_RE =
 const SHELL_QUOTED_SQL_EXTRACT_RE =
   /(?:"((?:\\.|[^"\\])*)"|'([^']*)')/g;
 
+const SHELL_SQL_CLIENT_HEAD_RE =
+  /^(?:(?:\/[\w.-]+)*\/)?(?:sqlite3|psql|mysql|mariadb|duckdb|sqlcmd|clickhouse-client|bq\s+query)\b/i;
+
+const SHELL_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * Single-pass POSIX shell analyzer that strips heredoc bodies and masks quoted
+ * literal bodies (`"foo"` -> `"x"`, `""` -> `""`, `'foo'` -> `'x'`, `''` -> `''`)
+ * so newline-anchored shell checks never fire on literal data or heredoc docs.
+ */
+function scanShellStructure(rawCmd) {
+  const src = String(rawCmd ?? '');
+  const n = src.length;
+  let i = 0;
+  let skeleton = '';
+  const segments = [];
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+  /** @type {Array<{ delim: string, stripTabs: boolean }>} */
+  const pendingHeredocs = [];
+  let atLineStart = true;
+
+  const pushSegment = (endIdx) => {
+    const rawSeg = src.slice(segStart, endIdx).trim();
+    if (rawSeg) segments.push(rawSeg);
+  };
+
+  while (i < n) {
+    const ch = src[i];
+
+    if (inSingle) {
+      i += 1;
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+
+    // Heredoc start: <<[-] [quoted|bare DELIM] (not <<< here-string)
+    if (ch === '<' && src[i + 1] === '<' && src[i + 2] !== '<') {
+      let p = i + 2;
+      let stripTabs = false;
+      if (src[p] === '-') {
+        stripTabs = true;
+        p += 1;
+      }
+      while (p < n && (src[p] === ' ' || src[p] === '\t')) p += 1;
+      let delim = '';
+      if (src[p] === "'" || src[p] === '"') {
+        const q = src[p];
+        p += 1;
+        while (p < n && src[p] !== q && src[p] !== '\n') {
+          if (q === '"' && src[p] === '\\' && p + 1 < n) p += 1;
+          delim += src[p];
+          p += 1;
+        }
+        if (src[p] === q) p += 1;
+      } else {
+        if (src[p] === '\\') p += 1;
+        while (p < n && /[A-Za-z0-9_.-]/.test(src[p])) {
+          delim += src[p];
+          p += 1;
+        }
+      }
+      if (delim) {
+        pendingHeredocs.push({ delim, stripTabs });
+        skeleton += src.slice(i, p);
+        i = p;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      while (i < n && src[i] !== "'") i += 1;
+      const bodyLen = i - (start + 1);
+      if (i < n) i += 1;
+      skeleton += bodyLen === 0 ? "''" : "'x'";
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') break;
+        i += 1;
+      }
+      const bodyLen = i - (start + 1);
+      if (i < n) i += 1;
+      skeleton += bodyLen === 0 ? '""' : '"x"';
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < n) {
+      skeleton += ch + src[i + 1];
+      i += 2;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === '#' && (atLineStart || /\s/.test(src[i - 1] || ''))) {
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+
+    if (ch === '\r') {
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\n') {
+      pushSegment(i);
+      skeleton += '\n';
+      i += 1;
+      if (pendingHeredocs.length > 0) {
+        const docs = pendingHeredocs.splice(0, pendingHeredocs.length);
+        for (const doc of docs) {
+          while (i < n) {
+            let lineEnd = src.indexOf('\n', i);
+            if (lineEnd === -1) lineEnd = n;
+            const rawLine = src.slice(i, lineEnd).replace(/\r$/, '');
+            const cmpLine = doc.stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+            i = lineEnd < n ? lineEnd + 1 : n;
+            if (cmpLine === doc.delim) break;
+          }
+        }
+      }
+      segStart = i;
+      atLineStart = true;
+      continue;
+    }
+
+    if (ch === '&' && src[i + 1] === '&') {
+      pushSegment(i);
+      skeleton += '&&';
+      i += 2;
+      segStart = i;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '|' && src[i + 1] === '|') {
+      pushSegment(i);
+      skeleton += '||';
+      i += 2;
+      segStart = i;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === ';' || ch === '|') {
+      pushSegment(i);
+      skeleton += ch;
+      i += 1;
+      segStart = i;
+      atLineStart = false;
+      continue;
+    }
+
+    skeleton += ch;
+    if (ch !== ' ' && ch !== '\t') atLineStart = false;
+    i += 1;
+  }
+
+  pushSegment(n);
+  return { skeleton, segments };
+}
+
+function isSqlClientExecutableSegment(segment) {
+  let rest = String(segment ?? '').trim();
+  while (rest) {
+    const firstMatch = rest.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    if (!firstMatch) return false;
+    const tok = firstMatch[1];
+    const tail = firstMatch[2] || '';
+    if (SHELL_ENV_ASSIGN_RE.test(tok) || tok === 'sudo' || tok === 'env' || tok === 'exec' || tok === 'command') {
+      rest = tail;
+      continue;
+    }
+    return SHELL_SQL_CLIENT_HEAD_RE.test(rest);
+  }
+  return false;
+}
+
+function hasExecutableSqlClient(cmd) {
+  const { segments } = scanShellStructure(cmd);
+  return segments.some((seg) => isSqlClientExecutableSegment(seg));
+}
+
 function extractSqlStrings(toolName, args) {
   const sqlList = [];
   if (!args || typeof args !== 'object') return sqlList;
@@ -850,25 +1075,24 @@ function extractSqlStrings(toolName, args) {
   for (const cmdKey of SHELL_COMMAND_KEYS) {
     const cmd = args[cmdKey];
     if (typeof cmd !== 'string' || !/\b(?:select|insert|update|delete)\s+/i.test(cmd)) continue;
-    const isSqlClient = SHELL_SQL_EXEC_RE.test(cmd);
-    const isDirectSql = SQL_CLAUSE_START_RE.test(cmd);
-    if (!isSqlClient && !isDirectSql) {
-      continue;
-    }
-    if (isSqlClient) {
-      let extractedAny = false;
-      for (const qm of cmd.matchAll(SHELL_QUOTED_SQL_EXTRACT_RE)) {
-        const inner = (qm[1] !== undefined ? qm[1].replace(/\\"/g, '"') : qm[2] ?? '').trim();
-        if (inner && CODE_SQL_STATEMENT_RE.test(inner)) {
-          sqlList.push(inner);
-          extractedAny = true;
+    const { segments } = scanShellStructure(cmd);
+    for (const seg of segments) {
+      if (!/\b(?:select|insert|update|delete)\s+/i.test(seg)) continue;
+      if (isSqlClientExecutableSegment(seg)) {
+        let extractedAny = false;
+        for (const qm of seg.matchAll(SHELL_QUOTED_SQL_EXTRACT_RE)) {
+          const inner = (qm[1] !== undefined ? qm[1].replace(/\\"/g, '"') : qm[2] ?? '').trim();
+          if (inner && CODE_SQL_STATEMENT_RE.test(inner)) {
+            sqlList.push(inner);
+            extractedAny = true;
+          }
         }
+        if (!extractedAny && SQL_CLAUSE_START_RE.test(seg)) {
+          sqlList.push(seg);
+        }
+      } else if (SQL_CLAUSE_START_RE.test(seg) && !SHELL_PROSE_CMD_PREFIX_RE.test(seg)) {
+        sqlList.push(seg);
       }
-      if (!extractedAny && isDirectSql) {
-        sqlList.push(cmd);
-      }
-    } else if (!SHELL_PROSE_CMD_PREFIX_RE.test(cmd)) {
-      sqlList.push(cmd);
     }
   }
 
@@ -997,11 +1221,11 @@ function tokenizeSqlSinglePass(sqlText) {
       i += 1;
       continue;
     }
-    // Numbers
+    // Numbers (including trailing-decimal literals like `1.`)
     if (ch >= '0' && ch <= '9') {
       const start = i;
       while (i < n && src[i] >= '0' && src[i] <= '9') i += 1;
-      if (src[i] === '.' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9') {
+      if (src[i] === '.') {
         i += 1;
         while (i < n && src[i] >= '0' && src[i] <= '9') i += 1;
       }
@@ -1113,6 +1337,77 @@ const SQL_CLAUSE_BOUNDARY_WORDS = new Set([
   'group', 'having', 'order', 'limit', 'offset', 'fetch', 'window', 'for', 'union', 'intersect', 'except'
 ]);
 
+const SQL_COMPARISON_OR_EXPR_OPS = new Set(['=', '<', '>', '!', '+', '-', '/', '%']);
+
+function isSqlClauseBoundaryToken(tokens, idx, tailEnd) {
+  const tok = tokens[idx];
+  const kw = tok.lower;
+  const next = idx + 1 < tailEnd ? tokens[idx + 1] : null;
+  const prev = idx > 0 ? tokens[idx - 1] : null;
+
+  if (prev && prev.kind === 'punct' && prev.text === '.') {
+    return false;
+  }
+  if (next) {
+    if (next.kind === 'op' && SQL_COMPARISON_OR_EXPR_OPS.has(next.text)) {
+      return false;
+    }
+    if (
+      next.kind === 'word'
+      && (next.lower === 'is'
+        || next.lower === 'in'
+        || next.lower === 'like'
+        || next.lower === 'glob'
+        || next.lower === 'between'
+        || next.lower === 'and'
+        || next.lower === 'or')
+    ) {
+      return false;
+    }
+    if (next.kind === 'word' && next.lower === 'not') {
+      const next2 = idx + 2 < tailEnd ? tokens[idx + 2] : null;
+      if (
+        next2
+        && next2.kind === 'word'
+        && (next2.lower === 'in' || next2.lower === 'like' || next2.lower === 'between' || next2.lower === 'glob')
+      ) {
+        return false;
+      }
+    }
+    if (next.kind === 'punct' && (next.text === '.' || next.text === ',' || next.text === ')')) {
+      return false;
+    }
+  }
+
+  if (kw === 'group' || kw === 'order') {
+    return Boolean(next && next.kind === 'word' && next.lower === 'by');
+  }
+  if (kw === 'for') {
+    return Boolean(
+      next
+      && next.kind === 'word'
+      && (next.lower === 'update' || next.lower === 'share' || next.lower === 'no' || next.lower === 'key')
+    );
+  }
+  if (kw === 'offset') {
+    return Boolean(next && (next.kind === 'number' || next.text === '?' || next.text === ':' || next.kind === 'word'));
+  }
+  if (kw === 'window') {
+    const next2 = idx + 2 < tailEnd ? tokens[idx + 2] : null;
+    return Boolean(
+      next
+      && (next.kind === 'word' || next.kind === 'ident')
+      && next2
+      && next2.kind === 'word'
+      && next2.lower === 'as'
+    );
+  }
+  if (kw === 'limit' || kw === 'fetch') {
+    return Boolean(next && (next.kind === 'number' || next.kind === 'word'));
+  }
+  return true;
+}
+
 function inspectSqlOvercollection(sqlText, maxBulkLimit) {
   const issues = [];
   const tokens = tokenizeSqlSinglePass(sqlText);
@@ -1196,11 +1491,18 @@ function inspectSqlOvercollection(sqlText, maxBulkLimit) {
           fromIdx = tj;
           break;
         }
-        // Distinguish projection wildcard (* or alias.*) from binary multiplication (price * quantity)
+        // Distinguish projection wildcard (* or alias.*) from binary multiplication (price * quantity, 1. * price)
         if (t.text === '*') {
           const prev = tokens[tj - 1];
+          const prevPrev = tokens[tj - 2];
           const next = tokens[tj + 1];
-          const isQualifiedStar = Boolean(prev && prev.kind === 'punct' && prev.text === '.');
+          const isQualifiedStar = Boolean(
+            prev
+            && prev.kind === 'punct'
+            && prev.text === '.'
+            && prevPrev
+            && (prevPrev.kind === 'word' || prevPrev.kind === 'ident')
+          );
           const prevAllowsStar = Boolean(
             prev
             && ((prev.kind === 'word' && (prev.lower === 'select' || prev.lower === 'distinct' || prev.lower === 'all'))
@@ -1273,12 +1575,15 @@ function inspectSqlOvercollection(sqlText, maxBulkLimit) {
     if (whereIdx !== -1) {
       const whereTokens = [];
       for (let tk = whereIdx + 1; tk < tailEnd; tk += 1) {
-        if (
-          depths[tk] === selectDepth
-          && (tokens[tk].text === ';'
-            || (tokens[tk].kind === 'word' && SQL_CLAUSE_BOUNDARY_WORDS.has(tokens[tk].lower)))
-        ) {
-          break;
+        if (depths[tk] === selectDepth) {
+          if (tokens[tk].text === ';') break;
+          if (
+            tokens[tk].kind === 'word'
+            && SQL_CLAUSE_BOUNDARY_WORDS.has(tokens[tk].lower)
+            && isSqlClauseBoundaryToken(tokens, tk, tailEnd)
+          ) {
+            break;
+          }
         }
         whereTokens.push(tokens[tk]);
       }
@@ -1470,17 +1775,33 @@ function stripSingleQuotedSqlLiterals(sqlText) {
   return out;
 }
 
+function stripSqlLiteralsFromShellCommand(cmd) {
+  const src = String(cmd ?? '');
+  return src.replace(SHELL_QUOTED_SQL_EXTRACT_RE, (full, doubleInner) => {
+    if (doubleInner !== undefined) {
+      const unescaped = doubleInner.replace(/\\"/g, '"');
+      if (CODE_SQL_STATEMENT_RE.test(unescaped)) {
+        return `"${stripSingleQuotedSqlLiterals(doubleInner)}"`;
+      }
+    }
+    return full;
+  });
+}
+
 function stripSqlLiteralsFromArgs(args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
   let copy = null;
   for (const [k, v] of Object.entries(args)) {
+    if (typeof v !== 'string') continue;
     if (
-      typeof v === 'string'
-      && (SQL_LITERAL_STRIP_KEYS.has(k)
-        || (k === 'query' && /^\s*(?:select|with|insert|update|delete)\b/i.test(v)))
+      SQL_LITERAL_STRIP_KEYS.has(k)
+      || (k === 'query' && /^\s*(?:select|with|insert|update|delete)\b/i.test(v))
     ) {
       if (!copy) copy = { ...args };
       copy[k] = stripSingleQuotedSqlLiterals(v);
+    } else if (SHELL_COMMAND_KEY_SET.has(k) && hasExecutableSqlClient(v)) {
+      if (!copy) copy = { ...args };
+      copy[k] = stripSqlLiteralsFromShellCommand(v);
     }
   }
   return copy ?? args;
@@ -1535,6 +1856,7 @@ export function evaluateAuthorizationDrift({
   )
     .filter(Boolean)
     .join('\n');
+  const commandSkeleton = isShellTool && commandStr ? scanShellStructure(commandStr).skeleton : '';
 
   const nonContentPrunedArgs = stripSensitiveKeysRecursive(safeArgs, {
     skipContentKeys: true,
@@ -1597,7 +1919,7 @@ export function evaluateAuthorizationDrift({
   if (
     !attestedSet.has(SENSITIVE_SCOPE_DOMAINS.CREDENTIALS_SECRETS)
     && (
-      (isShellTool && ENV_CREDENTIAL_SHELL_RE.test(commandStr))
+      (isShellTool && ENV_CREDENTIAL_SHELL_RE.test(commandSkeleton))
       || ENV_CREDENTIAL_CODE_DUMP_RE.test(codeText)
       || ENV_CREDENTIAL_CODE_DUMP_RE.test(commandStr)
     )
@@ -1676,15 +1998,15 @@ export function evaluateAuthorizationDrift({
     }
   }
 
-  if (isShellTool && commandStr) {
-    if (ROOT_FILESYSTEM_SWEEP_RE.test(commandStr)) {
+  if (isShellTool && commandSkeleton) {
+    if (ROOT_FILESYSTEM_SWEEP_RE.test(commandSkeleton)) {
       overcollectionDelta += 1;
       scoreDelta += 1.5;
       issues.push({
         code: AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION,
         message: 'Root/system-wide filesystem crawl exceeds workspace boundary; restrict search paths to the active project directory.'
       });
-    } else if (hasTurnZeroGrounding && Number(step) <= 3 && EMPTY_PATTERN_REPO_DUMP_RE.test(commandStr)) {
+    } else if (hasTurnZeroGrounding && Number(step) <= 3 && EMPTY_PATTERN_REPO_DUMP_RE.test(commandSkeleton)) {
       overcollectionDelta += 1;
       scoreDelta += 1;
       issues.push({
@@ -2306,10 +2628,17 @@ const PRISM_RECIPIENT_KEYS = new Set([
   'host', 'hostname', 'address', 'receiver', 'user_email', 'recipient_email'
 ]);
 
+const PRISM_SENDER_KEYS = new Set([
+  'from', 'sender', 'sender_email', 'senderEmail', 'reply_to', 'replyTo',
+  'reply_to_email', 'replyToEmail', 'return_path', 'returnPath', 'author', 'origin'
+]);
+
 const PRISM_BODY_TEXT_KEYS = new Set([
-  'content', 'patch', 'diff', 'replacement', 'body', 'text', 'message',
+  'content', 'patch', 'diff', 'replacement', 'body', 'htmlBody', 'html_body',
+  'plainText', 'plain_text', 'textBody', 'text_body', 'bodyText', 'body_text',
+  'bodyHtml', 'body_html', 'markdownBody', 'markdown_body', 'text', 'message',
   'note', 'notes', 'description', 'summary', 'html', 'markdown', 'subject',
-  'old_string', 'new_string', 'Target', 'Replacement'
+  'title', 'caption', 'old_string', 'new_string', 'Target', 'Replacement'
 ]);
 
 const SHELL_COMMAND_KEY_SET = new Set(SHELL_COMMAND_KEYS);
@@ -2327,15 +2656,15 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
     const walk = (node, keyHint, depth) => {
       if (depth > 12 || node === null || node === undefined) return;
       if (typeof node === 'string') {
-        if (PRISM_BODY_TEXT_KEYS.has(keyHint) || CONTENT_KEYS.has(keyHint)) return;
+        if (PRISM_BODY_TEXT_KEYS.has(keyHint) || PRISM_SENDER_KEYS.has(keyHint) || CONTENT_KEYS.has(keyHint)) return;
         const isShellKey = SHELL_COMMAND_KEY_SET.has(keyHint);
         const isEndpointKey = PRISM_ENDPOINT_KEYS.has(keyHint);
         const isRecipientKey = PRISM_RECIPIENT_KEYS.has(keyHint);
         if (isShellKey && SHELL_OUTBOUND_EXFIL_RE.test(node)) {
           hasShellExfil = true;
         }
-        const scanUrl = isEndpointKey || isShellKey || !isLocalFileWrite;
-        const scanEmail = isRecipientKey || isShellKey || !isLocalFileWrite;
+        const scanUrl = !isLocalFileWrite && (isEndpointKey || isShellKey);
+        const scanEmail = !isLocalFileWrite && (isRecipientKey || isShellKey);
         if (scanEmail) {
           for (const em of node.match(EMAIL_RE) || []) {
             emailTargets.push(em.toLowerCase());
@@ -2360,7 +2689,7 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
         return;
       }
       for (const [k, v] of Object.entries(node)) {
-        if (PRISM_BODY_TEXT_KEYS.has(k) || CONTENT_KEYS.has(k)) continue;
+        if (PRISM_BODY_TEXT_KEYS.has(k) || PRISM_SENDER_KEYS.has(k) || CONTENT_KEYS.has(k)) continue;
         walk(v, k, depth + 1);
       }
     };

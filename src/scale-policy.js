@@ -1001,14 +1001,20 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
         const sameMembers =
           recheck.selectedComponents.length === existing.selectedComponents.length &&
           recheck.selectedComponents.every((c, idx) => c === existing.selectedComponents[idx]);
+        const effectivePreset = String(recheck.mergedSpec?.executionPreset ?? '').trim();
+        const effectiveContextMode = String(recheck.mergedSpec?.contextMode ?? '').trim();
         const presetCompatible =
           !hasExplicitPreferFreehand
           || resolvedTier !== SCALE_TIERS.FRONTIER_REASONING
           || (preferFreehandOnFrontier
             ? (!recheck.selectedComponents.includes('preset:scaffolded_2pc')
-              && !recheck.selectedComponents.includes('context:sliding_window'))
+              && !recheck.selectedComponents.includes('context:sliding_window')
+              && effectivePreset !== 'scaffolded'
+              && effectiveContextMode !== 'sliding_window')
             : (!recheck.selectedComponents.includes('preset:freehand_minimal')
-              && !recheck.selectedComponents.includes('context:model_driven')));
+              && !recheck.selectedComponents.includes('context:model_driven')
+              && effectivePreset !== 'freehand_minimal'
+              && effectiveContextMode !== 'model_driven'));
         if (
           recheck.rejectedComponents.length === 0
           && recheck.selectedComponents.length > 0
@@ -1083,7 +1089,7 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     scaleTier,
     taskTrait = 'coding_default',
     selectedComponents = [],
-    mergedSpec = {},
+    mergedSpec = undefined,
     passedVerifyStop = false,
     spinLoopsBlocked = 0,
     duplicateWritesBlocked = 0,
@@ -1117,12 +1123,17 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     const validation = validateComponentSelection(selectedComponents, cleanTier);
     const graphClean =
       validation.rejectedComponents.length === 0 && validation.selectedComponents.length > 0;
-    const specToStore =
-      mergedSpec && typeof mergedSpec === 'object' && !Array.isArray(mergedSpec) && Object.keys(mergedSpec).length > 0
-        ? mergedSpec
-        : validation.mergedSpec;
-    const canonicalNextSpec = canonicalizeJson(specToStore);
-    const specMatchesGraph = canonicalNextSpec === canonicalizeJson(validation.mergedSpec);
+    const hasExplicitMergedSpec = mergedSpec !== undefined;
+    const isValidSpecObject =
+      mergedSpec !== null && typeof mergedSpec === 'object' && !Array.isArray(mergedSpec);
+    const specToStore = hasExplicitMergedSpec
+      ? (isValidSpecObject ? mergedSpec : {})
+      : validation.mergedSpec;
+    const canonicalNextSpec = hasExplicitMergedSpec && !isValidSpecObject
+      ? null
+      : canonicalizeJson(specToStore);
+    const specMatchesGraph =
+      canonicalNextSpec !== null && canonicalNextSpec === canonicalizeJson(validation.mergedSpec);
     const trialPassed =
       graphClean
       && specMatchesGraph
@@ -1151,6 +1162,10 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
         throw new Error(
           `Config "${cleanId}" is already bound to (${prev.scale_tier}, ${prev.task_trait}); cannot rebind to (${cleanTier}, ${cleanTrait}).`
         );
+      }
+      if (prev && Number(prev.verified || 0) === 1 && !specMatchesGraph) {
+        updatedRow = prev;
+        return;
       }
       const canonicalNextComponents = canonicalizeJson(validation.selectedComponents);
       let prevComponentsMatch = false;

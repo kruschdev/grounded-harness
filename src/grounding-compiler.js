@@ -440,7 +440,154 @@ function countNonEmptyLinesBounded(fullPath, fileSize, sampleLinesCount, sampleB
     return { count, estimated: false };
 }
 
-function extractLeadingJsonObjectsFromPrefix(sampleText, maxObjects = 25) {
+function skipJsonWhitespace(text, pos) {
+    let i = pos;
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) {
+        i += 1;
+    }
+    return i;
+}
+
+function scanJsonStringEnd(text, start) {
+    if (text[start] !== '"') return -1;
+    let escaped = false;
+    for (let i = start + 1; i < text.length; i += 1) {
+        const ch = text[i];
+        if (escaped) {
+            escaped = false;
+        } else if (ch === '\\') {
+            escaped = true;
+        } else if (ch === '"') {
+            return i + 1;
+        }
+    }
+    return -1;
+}
+
+function scanJsonValueEnd(text, start) {
+    const ch = text[start];
+    if (ch === undefined) return -1;
+    if (ch === '"') return scanJsonStringEnd(text, start);
+    if (ch === '{' || ch === '[') {
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        for (let i = start; i < text.length; i += 1) {
+            const c = text[i];
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (c === '\\') escaped = true;
+                else if (c === '"') inString = false;
+                continue;
+            }
+            if (c === '"') inString = true;
+            else if (c === '{' || c === '[') depth += 1;
+            else if (c === '}' || c === ']') {
+                depth -= 1;
+                if (depth === 0) return i + 1;
+            }
+        }
+        return -1;
+    }
+    let i = start;
+    while (i < text.length && !/[\s,}\]]/.test(text[i])) i += 1;
+    return i > start ? i : -1;
+}
+
+function extractTopLevelJsonObjectPrefixFields(text) {
+    const topLevelKeys = [];
+    const valueTypes = {};
+    const nullFields = [];
+    const emptyArrayFields = [];
+    const wildcardSet = new Set();
+    const seenKeys = new Set();
+    const seenNull = new Set();
+    const seenEmptyArr = new Set();
+
+    let i = skipJsonWhitespace(text, 0);
+    if (text[i] !== '{') {
+        return { topLevelKeys, valueTypes, nullFields, emptyArrayFields, wildcardCandidateFields: [], parsedOk: false };
+    }
+    i = skipJsonWhitespace(text, i + 1);
+
+    while (i < text.length) {
+        if (text[i] === '}') break;
+        if (text[i] === ',') {
+            i = skipJsonWhitespace(text, i + 1);
+            continue;
+        }
+        if (text[i] !== '"') break;
+        const keyEnd = scanJsonStringEnd(text, i);
+        if (keyEnd === -1) break;
+        let key;
+        try {
+            key = JSON.parse(text.slice(i, keyEnd));
+        } catch {
+            break;
+        }
+        i = skipJsonWhitespace(text, keyEnd);
+        if (text[i] !== ':') break;
+        i = skipJsonWhitespace(text, i + 1);
+        if (i >= text.length) break;
+
+        const valStart = i;
+        const valEnd = scanJsonValueEnd(text, valStart);
+        if (valEnd === -1) break;
+        const rawVal = text.slice(valStart, valEnd);
+        const delim = text[valEnd];
+        if (rawVal[0] !== '"' && rawVal[0] !== '{' && rawVal[0] !== '[' && (valEnd >= text.length || !/[\s,}]/.test(delim))) {
+            break;
+        }
+
+        const inPreview = !seenKeys.has(key) && topLevelKeys.length < MAX_COLUMNS;
+        if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            if (inPreview) topLevelKeys.push(key);
+        }
+
+        if (rawVal === 'null') {
+            if (inPreview) valueTypes[key] = 'null';
+            if (!seenNull.has(key)) {
+                seenNull.add(key);
+                nullFields.push(key);
+                wildcardSet.add(key);
+            }
+        } else if (rawVal[0] === '[') {
+            const inner = rawVal.slice(1, -1).trim();
+            if (inner === '') {
+                if (inPreview) valueTypes[key] = 'array(empty [])';
+                if (!seenEmptyArr.has(key)) {
+                    seenEmptyArr.add(key);
+                    emptyArrayFields.push(key);
+                    wildcardSet.add(key);
+                }
+            } else if (inPreview) {
+                valueTypes[key] = 'array';
+            }
+        } else if (inPreview) {
+            if (rawVal[0] === '{') valueTypes[key] = 'object';
+            else if (rawVal[0] === '"') valueTypes[key] = 'string';
+            else if (rawVal === 'true' || rawVal === 'false') valueTypes[key] = 'boolean';
+            else {
+                const n = Number(rawVal);
+                if (Number.isFinite(n)) valueTypes[key] = Number.isInteger(n) ? 'integer' : 'float';
+            }
+        }
+
+        i = skipJsonWhitespace(text, valEnd);
+    }
+
+    return {
+        topLevelKeys,
+        valueTypes,
+        nullFields,
+        emptyArrayFields,
+        wildcardCandidateFields: [...wildcardSet],
+        parsedOk: true
+    };
+}
+
+function extractLeadingJsonObjectsFromPrefix(sampleText, maxObjects = Infinity) {
     const objects = [];
     let i = sampleText.search(/\S/);
     if (i < 0 || sampleText[i] !== '[') return objects;
@@ -596,7 +743,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
     } catch {
         const trimmed = text.trimStart();
         if (trimmed.startsWith('[')) {
-            const sampleObjs = extractLeadingJsonObjectsFromPrefix(trimmed, 25);
+            const sampleObjs = extractLeadingJsonObjectsFromPrefix(trimmed, Infinity);
             const {
                 topLevelKeys,
                 valueTypes,
@@ -623,6 +770,22 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 wildcardCandidateFields
             };
         }
+        if (trimmed.startsWith('{')) {
+            const prefixFields = extractTopLevelJsonObjectPrefixFields(trimmed);
+            return {
+                ...base,
+                format: 'json',
+                rootType: 'object',
+                recordCount: prefixFields.topLevelKeys.length,
+                recordCountEstimated: true,
+                hazardScanIncomplete: true,
+                topLevelKeys: prefixFields.topLevelKeys,
+                valueTypes: prefixFields.valueTypes,
+                nullFields: prefixFields.nullFields,
+                emptyArrayFields: prefixFields.emptyArrayFields,
+                wildcardCandidateFields: prefixFields.wildcardCandidateFields
+            };
+        }
         const topLevelKeys = [];
         const seen = new Set();
         for (const m of trimmed.matchAll(/"([A-Za-z0-9_.-]{1,64})"\s*:/g)) {
@@ -634,9 +797,10 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
         return {
             ...base,
             format: 'json',
-            rootType: trimmed.startsWith('{') ? 'object' : 'unknown',
+            rootType: 'unknown',
             recordCount: topLevelKeys.length,
             recordCountEstimated: true,
+            hazardScanIncomplete: true,
             topLevelKeys,
             valueTypes: {},
             nullFields: [],
@@ -887,17 +1051,17 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
                     : readBoundedBuffer(fullPath, Math.min(fileSize, LARGE_FILE_PREFIX_BYTES));
                 return crypto.createHash('sha256').update(prefixBuf).digest('hex');
             };
-            if (fileSize <= headBuffer.length) {
+            if (fileSize > 67108864) {
+                sha256 = computeLargePrefixSha256();
+            } else if (fileSize <= headBuffer.length) {
                 sha256 = crypto.createHash('sha256').update(headBuffer).digest('hex');
-            } else if (fileSize <= 67108864) {
+            } else {
                 try {
                     const fullBuf = fs.readFileSync(fullPath);
                     sha256 = crypto.createHash('sha256').update(fullBuf).digest('hex');
                 } catch {
                     sha256 = computeLargePrefixSha256();
                 }
-            } else {
-                sha256 = computeLargePrefixSha256();
             }
             fileDigests[relPath] = sha256;
 
@@ -1055,12 +1219,34 @@ export async function compileTurnZeroGrounding(options = {}) {
         workspaceOptions = {}
     } = options || {};
 
-    const resolvedWorkspaceDir =
-        typeof workspaceDir === 'string' && workspaceDir.trim()
-            ? workspaceDir
-            : (typeof options?.workspace_dir === 'string' && options.workspace_dir.trim()
-                ? options.workspace_dir
-                : null);
+    const hasCamelWorkspaceDir = typeof workspaceDir === 'string' && workspaceDir.trim().length > 0;
+    const hasSnakeWorkspaceDir = typeof options?.workspace_dir === 'string' && options.workspace_dir.trim().length > 0;
+    let resolvedWorkspaceDir = null;
+    if (hasCamelWorkspaceDir && hasSnakeWorkspaceDir) {
+        const canonicalCamel = path.resolve(workspaceDir.trim());
+        const canonicalSnake = path.resolve(options.workspace_dir.trim());
+        let realCamel = canonicalCamel;
+        let realSnake = canonicalSnake;
+        if (fs.existsSync(canonicalCamel)) {
+            try { realCamel = fs.realpathSync(canonicalCamel); } catch { realCamel = canonicalCamel; }
+        }
+        if (fs.existsSync(canonicalSnake)) {
+            try { realSnake = fs.realpathSync(canonicalSnake); } catch { realSnake = canonicalSnake; }
+        }
+        if (realCamel !== realSnake) {
+            return errorEnvelope(
+                'VALIDATION_ERROR',
+                'workspaceDir and workspace_dir must resolve to the same canonical path.',
+                { field: 'workspaceDir', workspaceDir: realCamel, workspace_dir: realSnake },
+                'krusch_ground_turn_zero'
+            );
+        }
+        resolvedWorkspaceDir = realCamel;
+    } else if (hasCamelWorkspaceDir) {
+        resolvedWorkspaceDir = workspaceDir.trim();
+    } else if (hasSnakeWorkspaceDir) {
+        resolvedWorkspaceDir = options.workspace_dir.trim();
+    }
 
     if (maxGroundingTokens !== undefined && maxGroundingTokens !== null) {
         if (
@@ -1160,25 +1346,40 @@ export async function compileTurnZeroGrounding(options = {}) {
         const fullGoalSection = `${goalHeader}${cleanGoal}`;
         if (estimateTokenCount(fullGoalSection) <= availableContextTokens) {
             goalSection = fullGoalSection;
+            goalTruncated = false;
+        } else if (estimateTokenCount(cleanGoal) <= availableContextTokens) {
+            goalSection = cleanGoal;
+            goalTruncated = false;
         } else {
-            goalTruncated = true;
             const goalHeaderTokens = estimateTokenCount(goalHeader);
             const bodyBudget = Math.max(0, availableContextTokens - goalHeaderTokens);
             const marker = '...[TRUNCATED]';
             const markerTokens = estimateTokenCount(marker);
+            let renderedBody = '';
             if (bodyBudget > markerTokens) {
                 const truncatedBody = truncateTextToTokenBudget(cleanGoal, bodyBudget - markerTokens);
-                goalSection = truncatedBody
-                    ? `${goalHeader}${truncatedBody}${marker}`
-                    : truncateTextToTokenBudget(cleanGoal, availableContextTokens);
-            } else if (bodyBudget > 0) {
-                const truncatedBody = truncateTextToTokenBudget(cleanGoal, bodyBudget);
-                goalSection = truncatedBody
-                    ? `${goalHeader}${truncatedBody}`
-                    : truncateTextToTokenBudget(cleanGoal, availableContextTokens);
-            } else {
-                goalSection = truncateTextToTokenBudget(cleanGoal, availableContextTokens);
+                if (truncatedBody) {
+                    const candidate = `${goalHeader}${truncatedBody}${marker}`;
+                    if (estimateTokenCount(candidate) <= availableContextTokens) {
+                        goalSection = candidate;
+                        renderedBody = truncatedBody;
+                    }
+                }
             }
+            if (!goalSection) {
+                const unadorned = truncateTextToTokenBudget(cleanGoal, availableContextTokens);
+                if (unadorned) {
+                    goalSection = unadorned;
+                    renderedBody = unadorned;
+                } else if (bodyBudget > 0) {
+                    const truncatedBody = truncateTextToTokenBudget(cleanGoal, bodyBudget);
+                    if (truncatedBody && estimateTokenCount(`${goalHeader}${truncatedBody}`) <= availableContextTokens) {
+                        goalSection = `${goalHeader}${truncatedBody}`;
+                        renderedBody = truncatedBody;
+                    }
+                }
+            }
+            goalTruncated = renderedBody !== cleanGoal;
         }
     } else if (cleanGoal) {
         goalTruncated = true;

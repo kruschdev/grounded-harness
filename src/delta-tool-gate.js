@@ -553,6 +553,8 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
   const pendingSearchCalls = new Map();
   let seenThoughtInTurn = false;
 
+  const mcpToolKey = (serverName, toolName) => JSON.stringify([serverName, toolName]);
+
   const recordLoadedSchemaEntry = (entry, allowMcp = true) => {
     if (!entry || typeof entry !== 'object') return;
     const entryType = String(entry.type ?? '').trim().toLowerCase();
@@ -569,12 +571,16 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
 
     if (allowMcp && (entryType === 'mcp_server_tool' || entryType === 'mcp_tool' || serverName)) {
       if (serverName && rawName) {
-        const qualified = rawName.startsWith(`${serverName}:`) ? rawName : `${serverName}:${rawName}`;
-        loadedMcpTools.add(qualified);
-        loadedToolNames.add(qualified);
+        loadedMcpTools.add(mcpToolKey(serverName, rawName));
+        loadedToolNames.add(`${serverName}:${rawName}`);
       } else if (rawName && rawName.includes(':')) {
-        loadedMcpTools.add(rawName);
-        loadedToolNames.add(rawName);
+        const sepIdx = rawName.indexOf(':');
+        const inferredServer = rawName.slice(0, sepIdx);
+        const inferredTool = rawName.slice(sepIdx + 1);
+        if (inferredServer && inferredTool) {
+          loadedMcpTools.add(mcpToolKey(inferredServer, inferredTool));
+          loadedToolNames.add(rawName);
+        }
       }
       return;
     }
@@ -662,12 +668,12 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       const serverName = String(step.server_name ?? '').trim();
       const fnName = String(step.name ?? '').trim();
       const qualifiedName = serverName && fnName ? `${serverName}:${fnName}` : fnName;
+      const toolKey = serverName && fnName ? mcpToolKey(serverName, fnName) : '';
       const requiresSearch = Boolean(
         (serverName && deferredMcpSet.has(serverName)) ||
-        (qualifiedName && deferredSet.has(qualifiedName)) ||
-        (fnName && deferredSet.has(fnName))
+        (qualifiedName && deferredSet.has(qualifiedName))
       );
-      if (requiresSearch && (!qualifiedName || !loadedMcpTools.has(qualifiedName))) {
+      if (requiresSearch && (!toolKey || !loadedMcpTools.has(toolKey))) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,

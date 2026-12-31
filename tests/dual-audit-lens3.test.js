@@ -631,3 +631,417 @@ describe('Dual Audit Round 1 — Lens 3 P0/P1 regressions', () => {
     assert.equal(envelope.tool, 'krusch_grounded_serve');
   });
 });
+
+describe('Dual Audit Round 2 — Lens 3 P0/P1 regressions', () => {
+  test('R2-1 (P0): MCP tuple identity prevents colon collisions across server/tool boundaries', () => {
+    const res = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's1', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's1',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel', name: 'east:lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'east:lookup' },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel', 'travel:east'] }
+    );
+    assert.equal(res.valid, false);
+    assert.equal(res.defects.length, 1);
+    assert.equal(res.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(res.defects[0].toolName, 'travel:east:lookup');
+  });
+
+  test('R2-2 (P1): deferred local functions do not gate eager MCP tools', () => {
+    const built = buildGeminiInteractionsTools(
+      [{ name: 'lookup', description: 'Local lookup function', inputSchema: { type: 'object', properties: {} } }],
+      {
+        mode: 'server',
+        model: 'gemini-4-argon',
+        forceDefer: true,
+        mcpServers: [{ name: 'travel', url: 'https://example.com/mcp', deferLoading: false }]
+      }
+    );
+    assert.deepEqual(built.deferredMcpServerNames, []);
+    assert.ok(built.deferredToolNames.includes('lookup'));
+
+    const res = validateGeminiStatelessToolHistory(
+      [{ type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }],
+      {
+        deferredToolNames: built.deferredToolNames,
+        deferredMcpServerNames: built.deferredMcpServerNames
+      }
+    );
+    assert.equal(res.valid, true);
+    assert.equal(res.defects.length, 0);
+
+    // Explicit qualified MCP name still gates the MCP tool.
+    const explicitGate = validateGeminiStatelessToolHistory(
+      [{ type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }],
+      { deferredToolNames: ['travel:lookup'], deferredMcpServerNames: [] }
+    );
+    assert.equal(explicitGate.valid, false);
+    assert.equal(explicitGate.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+  });
+
+  test('R2-3 (P1): truncated >1 MiB JSON array scans all complete prefix objects past 25', async () => {
+    await withTempDir((dir) => {
+      const normalObjs = Array.from({ length: 25 }, (_, i) => ({ id: i, ok: true }));
+      const hazardObj = { id: 25, bar: null, foo: [] };
+      const prefix = `[${[...normalObjs, hazardObj].map((o) => JSON.stringify(o)).join(',')},`;
+      const padCount = Math.ceil((1024 * 1024 + 4096) / 64);
+      const padItem = JSON.stringify({ id: 99, text: 'x'.repeat(48) });
+      const content = prefix + Array.from({ length: padCount }, () => padItem).join(',') + ']';
+      fs.writeFileSync(path.join(dir, 'large_arr.json'), content, 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+      const file = schema.files.find((f) => f.relPath === 'large_arr.json');
+      assert.equal(file.rootType, 'array');
+      assert.equal(file.hazardScanIncomplete, true);
+      assert.ok(file.nullFields.includes('bar'));
+      assert.ok(file.emptyArrayFields.includes('foo'));
+      assert.ok(file.wildcardCandidateFields.includes('bar'));
+      assert.ok(file.wildcardCandidateFields.includes('foo'));
+    });
+  });
+
+  test('R2-4 (P1): truncated >1 MiB JSON object sets hazardScanIncomplete and extracts top-level hazards', async () => {
+    await withTempDir((dir) => {
+      const prefix = '{"nested":{"innerNull":null,"innerEmpty":[]},"bar":null,"foo":[],"pad":"';
+      const content = prefix + 'A'.repeat(1024 * 1024 + 4096) + '"}';
+      fs.writeFileSync(path.join(dir, 'large_obj.json'), content, 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+      const file = schema.files.find((f) => f.relPath === 'large_obj.json');
+      assert.equal(file.rootType, 'object');
+      assert.equal(file.hazardScanIncomplete, true);
+      assert.deepEqual(file.nullFields, ['bar']);
+      assert.deepEqual(file.emptyArrayFields, ['foo']);
+      assert.ok(!file.nullFields.includes('innerNull'));
+      assert.ok(!file.emptyArrayFields.includes('innerEmpty'));
+    });
+  });
+
+  test('R2-5 (P1): CB-09 >64 MiB prefix SHA-256 holds even when maxDocBytes/maxSampleBytes exceed file size', async () => {
+    await withTempDir((dir) => {
+      const bigPath = path.join(dir, 'huge.bin');
+      const fd = fs.openSync(bigPath, 'w');
+      fs.writeSync(fd, Buffer.alloc(140000, 0x42));
+      fs.ftruncateSync(fd, 65 * 1024 * 1024);
+      fs.closeSync(fd);
+
+      const baseline = introspectWorkspaceSchemas(dir, { maxDocBytes: 65536, maxSampleBytes: 65536 });
+      const oversized = introspectWorkspaceSchemas(dir, {
+        maxDocBytes: 68157440,
+        maxSampleBytes: 68157440
+      });
+
+      assert.equal(oversized.fileDigests['huge.bin'], baseline.fileDigests['huge.bin']);
+
+      const noDrift = evaluateSourceFingerprintDrift({
+        baselineDigests: { 'huge.bin': oversized.fileDigests['huge.bin'] },
+        workspaceDir: dir
+      });
+      assert.equal(noDrift.drifted, false);
+    });
+  });
+
+  test('R2-6 (P1): goal header does not force unnecessary truncation or false goalTruncated flag', async () => {
+    const goal = 'Check invoice status for pending deliveries';
+    const r55 = await compileTurnZeroGrounding({
+      goal,
+      maxGroundingTokens: 55
+    });
+    assert.equal(r55.ok, true);
+    assert.equal(r55.data.goalTruncated, false);
+    assert.ok(r55.data.compiledContextBlock.includes(goal));
+    assert.ok(r55.data.tokenStats.totalGroundingTokens <= 55);
+
+    const r2 = await compileTurnZeroGrounding({
+      goal: 'hi',
+      maxGroundingTokens: 2
+    });
+    assert.equal(r2.ok, true);
+    assert.ok(r2.data.tokenStats.totalGroundingTokens <= 2);
+    if (r2.data.compiledContextBlock.includes('hi')) {
+      assert.equal(r2.data.goalTruncated, false);
+    }
+  });
+
+  test('R2-7 & R2-8 (P1): explicit empty mergedSpec fails agreement and same-ID mismatch preserves verified state', async () => {
+    const db = openSqliteDb(':memory:');
+    try {
+      const reg = createComponentEcosystemRegistry({ db, seedDefaults: false });
+      reg.registerComponent({ componentId: 'cmp:core', slot: 'core', label: 'Core', config: {} });
+
+      const initial = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        requestedComponents: ['cmp:core'],
+        reuseVerified: false
+      });
+      assert.deepEqual(initial.mergedSpec, {});
+
+      // Component config evolves to { mode: "new" } before trial arrives with explicit mergedSpec: {}
+      reg.registerComponent({ componentId: 'cmp:core', slot: 'core', label: 'Core', config: { mode: 'new' } });
+      const staleEmpty = reg.recordTrialEvaluation({
+        configId: initial.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        selectedComponents: initial.selectedComponents,
+        mergedSpec: {},
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(staleEmpty.trialPassed, false);
+      assert.equal(staleEmpty.verified, false);
+      assert.equal(reg.getVerifiedConfig({ scaleTier: SCALE_TIERS.MID_MODEL, taskTrait: 'coding_default' }), null);
+
+      // Now verify the valid { mode: "new" } config
+      const okTrial = reg.recordTrialEvaluation({
+        configId: initial.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        selectedComponents: initial.selectedComponents,
+        mergedSpec: { mode: 'new' },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(okTrial.verified, true);
+      assert.equal(okTrial.trialsRun, 1);
+      assert.equal(okTrial.trialsPassed, 1);
+
+      // R2-8: incompatible same-ID trial must preserve verified record and counters untouched
+      const badSameId = reg.recordTrialEvaluation({
+        configId: initial.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        selectedComponents: initial.selectedComponents,
+        mergedSpec: { mode: 'other' },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(badSameId.trialPassed, false);
+      assert.equal(badSameId.verified, true);
+      assert.equal(badSameId.trialsRun, 1);
+      assert.equal(badSameId.trialsPassed, 1);
+
+      const preserved = reg.getVerifiedConfig({ scaleTier: SCALE_TIERS.MID_MODEL, taskTrait: 'coding_default' });
+      assert.ok(preserved);
+      assert.equal(preserved.configId, initial.configId);
+      assert.deepEqual(preserved.mergedSpec, { mode: 'new' });
+
+      // Genuine failed trial against matching spec MUST still revoke verification
+      const realFail = reg.recordTrialEvaluation({
+        configId: initial.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        selectedComponents: initial.selectedComponents,
+        mergedSpec: { mode: 'new' },
+        passedVerifyStop: false,
+        minTrialsToVerify: 1
+      });
+      assert.equal(realFail.trialPassed, false);
+      assert.equal(realFail.verified, false);
+      assert.equal(reg.getVerifiedConfig({ scaleTier: SCALE_TIERS.MID_MODEL, taskTrait: 'coding_default' }), null);
+    } finally {
+      db.close();
+    }
+
+    // HTTP endpoint must forward explicit mergedSpec: {} distinctly from omission
+    const { server, harness, close } = buildServer({ dbPath: ':memory:' });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const reg = createComponentEcosystemRegistry({ db: harness.db });
+      reg.registerComponent({ componentId: 'cmp:http_e', slot: 'http_e', label: 'HTTP E', config: { mode: 'new' } });
+      const { port } = server.address();
+      const base = `http://127.0.0.1:${port}`;
+      const compRes = await fetch(`${base}/api/components/compose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scaleTier: SCALE_TIERS.MID_MODEL,
+          taskTrait: 'http_empty_spec',
+          requestedComponents: ['cmp:http_e'],
+          reuseVerified: false
+        })
+      });
+      assert.equal(compRes.status, 200);
+      const compJson = await compRes.json();
+
+      const evalRes = await fetch(`${base}/api/components/evaluate-trial`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          configId: compJson.data.configId,
+          scaleTier: compJson.data.scaleTier,
+          taskTrait: 'http_empty_spec',
+          selectedComponents: compJson.data.selectedComponents,
+          mergedSpec: {},
+          passedVerifyStop: true
+        })
+      });
+      assert.equal(evalRes.status, 200);
+      const evalJson = await evalRes.json();
+      assert.equal(evalJson.data.trialPassed, false);
+      assert.equal(evalJson.data.verified, false);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      close();
+    }
+  });
+
+  test('R2-9 (P1): >64 expanded dependency closure round-trips through /api/components/evaluate-trial', async () => {
+    const { server, harness, close } = buildServer({ dbPath: ':memory:' });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const reg = createComponentEcosystemRegistry({ db: harness.db });
+      for (let i = 0; i < 66; i += 1) {
+        reg.registerComponent({
+          componentId: `chain:n${String(i).padStart(2, '0')}`,
+          slot: `chain_slot_${i}`,
+          label: `Node ${i}`,
+          config: i === 65 ? { leaf: true } : {}
+        });
+        if (i > 0) {
+          reg.addRelationEdge({
+            fromId: `chain:n${String(i - 1).padStart(2, '0')}`,
+            toId: `chain:n${String(i).padStart(2, '0')}`,
+            relation: 'REQUIRES',
+            rationale: 'linear chain'
+          });
+        }
+      }
+
+      const { port } = server.address();
+      const base = `http://127.0.0.1:${port}`;
+      const compRes = await fetch(`${base}/api/components/compose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scaleTier: SCALE_TIERS.MID_MODEL,
+          taskTrait: 'long_chain',
+          requestedComponents: ['chain:n00'],
+          reuseVerified: false
+        })
+      });
+      assert.equal(compRes.status, 200);
+      const compJson = await compRes.json();
+      assert.equal(compJson.data.selectedComponents.length, 66);
+
+      const evalRes = await fetch(`${base}/api/components/evaluate-trial`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          configId: compJson.data.configId,
+          scaleTier: compJson.data.scaleTier,
+          taskTrait: 'long_chain',
+          selectedComponents: compJson.data.selectedComponents,
+          mergedSpec: compJson.data.mergedSpec,
+          passedVerifyStop: true,
+          minTrialsToVerify: 1
+        })
+      });
+      assert.equal(evalRes.status, 200);
+      const evalJson = await evalRes.json();
+      assert.equal(evalJson.data.trialPassed, true);
+      assert.equal(evalJson.data.verified, true);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      close();
+    }
+  });
+
+  test('R2-10 (P1): explicit preferFreehandOnFrontier checks effective custom preset/contextMode', () => {
+    const db = openSqliteDb(':memory:');
+    try {
+      const reg = createComponentEcosystemRegistry({ db });
+      reg.registerComponent({
+        componentId: 'preset:manual',
+        slot: 'custom_preset',
+        label: 'Manual Freehand Equivalent',
+        config: { executionPreset: 'freehand_minimal', contextMode: 'model_driven' }
+      });
+
+      const manual = reg.composeConfig({
+        model: 'gemini-4-argon',
+        taskTrait: 'custom_preset_trait',
+        requestedComponents: ['preset:manual'],
+        reuseVerified: false
+      });
+      const v = reg.recordTrialEvaluation({
+        configId: manual.configId,
+        scaleTier: manual.scaleTier,
+        taskTrait: 'custom_preset_trait',
+        selectedComponents: manual.selectedComponents,
+        mergedSpec: manual.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(v.verified, true);
+
+      const forcedScaffolded = reg.composeConfig({
+        model: 'gemini-4-argon',
+        taskTrait: 'custom_preset_trait',
+        preferFreehandOnFrontier: false,
+        reuseVerified: true
+      });
+      assert.equal(forcedScaffolded.reusedVerifiedConfig, false);
+      assert.equal(forcedScaffolded.mergedSpec.executionPreset, 'scaffolded');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('R2-11 (P1): conflicting workspaceDir and workspace_dir aliases are rejected with 400 / VALIDATION_ERROR', async () => {
+    await withTempDir(async (rootDir) => {
+      const dirA = path.join(rootDir, 'a');
+      const dirB = path.join(rootDir, 'b');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+
+      const directConflict = await compileTurnZeroGrounding({
+        goal: 'check conflict',
+        workspaceDir: dirA,
+        workspace_dir: dirB
+      });
+      assert.equal(directConflict.ok, false);
+      assert.equal(directConflict.error.code, 'VALIDATION_ERROR');
+
+      const directSame = await compileTurnZeroGrounding({
+        goal: 'check identical',
+        workspaceDir: dirA,
+        workspace_dir: path.join(rootDir, '.', 'a')
+      });
+      assert.equal(directSame.ok, true);
+
+      const { server, close } = buildServer({ dbPath: ':memory:', workspaceRoot: rootDir });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const { port } = server.address();
+        const base = `http://127.0.0.1:${port}`;
+
+        const conflictResp = await fetch(`${base}/api/ground`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'conflict', workspaceDir: 'a', workspace_dir: 'b' })
+        });
+        assert.equal(conflictResp.status, 400);
+        const conflictJson = await conflictResp.json();
+        assert.equal(conflictJson.error.code, 'VALIDATION_ERROR');
+
+        const sameResp = await fetch(`${base}/api/ground`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'same', workspaceDir: 'a', workspace_dir: './a' })
+        });
+        assert.equal(sameResp.status, 200);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+        close();
+      }
+    });
+  });
+});

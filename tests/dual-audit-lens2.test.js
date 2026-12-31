@@ -639,3 +639,365 @@ describe('Dual-Audit Round 1 Lens 2 Regressions (P0/P1)', () => {
     }
   });
 });
+
+describe('Dual-Audit Round 2 Lens 2 Regressions (P0/P1)', () => {
+  test('1-2. [P0] evolveRulesFromTraces rejects selected trajectory overwrite and nonexistent-dir symlink collisions', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-lens2-r2-col-'));
+    try {
+      const realDir = path.join(tmpDir, 'real');
+      const aliasDir = path.join(tmpDir, 'alias');
+      const trajSubdir = path.join(realDir, 'B');
+      fs.mkdirSync(trajSubdir, { recursive: true });
+      fs.symlinkSync(realDir, aliasDir);
+
+      // 1. Selected trajectory input collision
+      const trajFile = path.join(trajSubdir, 'T.traj.json');
+      const originalTraj = JSON.stringify({
+        messages: [
+          { role: 'assistant', extra: { actions: [{ command: 'echo hi' }] } },
+          { role: 'tool', content: '<returncode>0</returncode><output>hi</output>' }
+        ]
+      });
+      fs.writeFileSync(trajFile, originalTraj, 'utf8');
+
+      const trajCollision = await evolveRulesFromTraces({
+        trajDirs: [realDir],
+        rows: [{ task_id: 'T', config: 'B', resolved: true, submitted: true, exit_status: 'Submitted', turns: 1, patch_lines: 1 }],
+        outputPath: trajFile
+      });
+      assert.equal(trajCollision.ok, false);
+      assert.equal(trajCollision.error.code, 'OUTPUT_COLLISION');
+      assert.equal(fs.readFileSync(trajFile, 'utf8'), originalTraj, 'Must preserve selected trajectory input');
+
+      // 2. Nonexistent nested directories beneath symlink
+      const outReal = path.join(realDir, 'new', 'sub', 'results.json');
+      const outAlias = path.join(aliasDir, 'new', 'sub', 'results.json');
+      const symCollision = await evolveRulesFromTraces({
+        rows: [{ task_id: 'T', config: 'B', resolved: true, submitted: true, exit_status: 'Submitted', turns: 1, patch_lines: 1 }],
+        outputPath: outReal,
+        htmlProbePath: outAlias
+      });
+      assert.equal(symCollision.ok, false);
+      assert.equal(symCollision.error.code, 'OUTPUT_COLLISION');
+      assert.equal(fs.existsSync(path.join(realDir, 'new')), false, 'Must not create dir or write artifact on collision');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('3. [P1] hasOverlappingUnboundedWildcards allows disjoint linear token sequences and rejects wrapped cubic wildcards', () => {
+    for (const safeLinear of [
+      '^\\w+\\s+\\w+$',
+      '^\\d+\\s+\\d+$',
+      '^\\w+\\s+\\d+$',
+      '^\\w+\\s+\\S+$',
+      '^\\s*node\\s+\\S+\\s*$',
+      '^\\s*cat\\s+\\S+\\s*$',
+      '^\\s*git\\s+\\w+\\s+\\S+$',
+      '^\\s*npm\\s+\\w+\\s+\\w+$',
+      '^\\s*grep\\s+-\\w+\\s+\\S+$',
+      '^\\s*curl\\s+-\\w+\\s+\\S+$'
+    ]) {
+      const res = compileSafeRuleRegex(safeLinear, 'i');
+      assert.equal(res.ok, true, `Expected linear regex to compile: ${safeLinear} (err: ${res.error})`);
+    }
+
+    for (const badCubic of [
+      '^(?:.*)(?:.*)(?:.*)!$',
+      '^(?:[\\s\\S]*)(?:[\\s\\S]*)(?:[\\s\\S]*)!$',
+      '^[^\\n]*[^\\n]*[^\\n]*!$',
+      '^\\w+\\s*\\w+\\s*\\w+$'
+    ]) {
+      const res = compileSafeRuleRegex(badCubic, 'i');
+      assert.equal(res.ok, false, `Expected ReDoS rejection for: ${badCubic}`);
+    }
+  });
+
+  test('4. [P1] GH-EVO-03 distinguishes -v from -V, handles separator-terminated --version, quoted redirects, sed --in-place, and fs.promises mutations', () => {
+    const compiled = compileExecutableRules(DEFAULT_EVOLVED_HARNESS_RULES);
+    const evo03 = compiled.find((r) => r.id === 'GH-EVO-03');
+    assert.ok(evo03, 'GH-EVO-03 must compile');
+    const rawEvo03 = DEFAULT_EVOLVED_HARNESS_RULES.find((r) => r.id === 'GH-EVO-03');
+    assert.ok(rawEvo03.excludeRegex.length <= 560, `excludeRegex must stay <= 560 chars (got ${rawEvo03.excludeRegex.length})`);
+    const matchesEvo03 = (cmd) =>
+      evo03.commandRe.test(cmd) && !(evo03.excludeRe && evo03.excludeRe.test(cmd));
+
+    for (const validVerify of [
+      'pytest -v tests/test_core.py',
+      'python -m pytest -v tests',
+      'pytest -q'
+    ]) {
+      assert.equal(matchesEvo03(validVerify), true, `Must credit: ${validVerify}`);
+    }
+
+    for (const excluded of [
+      'pytest -V',
+      'pytest -V tests/test_core.py',
+      'python -m pytest -V tests',
+      'pytest --version; echo done',
+      'pytest --version&&echo done',
+      'pytest --version|cat',
+      'node -e "console.log(1)" > "src/my file.js"',
+      'pytest -q && sed --in-place s/a/b/ src/a.js',
+      "node -e \"import('node:fs').then(fs => fs.promises.appendFile('src/a.js', 'x'))\"",
+      "node -e \"import('node:fs').then(fs => fs.promises.rm('src/a.js'))\"",
+      "node -e \"import('node:fs').then(fs => fs.promises.rename('src/a.js', 'src/b.js'))\""
+    ]) {
+      assert.equal(matchesEvo03(excluded), false, `Must exclude: ${excluded}`);
+    }
+  });
+
+  test('5. [P1] Legacy observation fallback rejects mid-sentence markup in user prose', () => {
+    const prose = extractShellCommandsFromTrajectory({
+      messages: [
+        { role: 'assistant', extra: { actions: [{ command: 'echo ok' }] } },
+        { role: 'user', content: 'Please explain the example <returncode>1</returncode> in the manual.' }
+      ]
+    });
+    assert.equal(prose.length, 1);
+    assert.equal(prose[0].returncode, null);
+    assert.equal(prose[0].outputPreview, '');
+
+    const outputProse = extractShellCommandsFromTrajectory({
+      messages: [
+        { role: 'assistant', extra: { actions: [{ command: 'echo ok' }] } },
+        { role: 'user', content: 'See <output>foo</output> for details.' }
+      ]
+    });
+    assert.equal(outputProse.length, 1);
+    assert.equal(outputProse[0].returncode, null);
+    assert.equal(outputProse[0].outputPreview, '');
+
+    const validBoundary = extractShellCommandsFromTrajectory({
+      messages: [
+        { role: 'assistant', extra: { actions: [{ command: 'echo ok' }] } },
+        { role: 'user', content: '<returncode>0</returncode><output>ok</output>' }
+      ]
+    });
+    assert.equal(validBoundary.length, 1);
+    assert.equal(validBoundary[0].returncode, 0);
+    assert.equal(validBoundary[0].outputPreview, 'ok');
+  });
+
+  test('6. [P1] DART union-string preservation, explicit number pagination validation, and stringified signed-integer bounds', () => {
+    // Union permitting string preserves valid strings (top-level and nested)
+    const unionNested = inspectAndRepairDartBoundaries({
+      toolName: 'update_record',
+      args: { record: { page: '0012', status: 'false' } },
+      toolSchema: {
+        properties: {
+          record: {
+            type: 'object',
+            properties: {
+              page: { type: ['string', 'integer'] },
+              status: { anyOf: [{ type: 'boolean' }, { type: 'string' }] }
+            }
+          }
+        }
+      }
+    });
+    assert.equal(unionNested.action, 'ALLOW');
+    assert.equal(unionNested.repairedArgs.record.page, '0012');
+    assert.equal(unionNested.repairedArgs.record.status, 'false');
+
+    const unionPag = inspectAndRepairDartBoundaries({
+      toolName: 'list_items',
+      args: { limit: 'all' },
+      toolSchema: {
+        properties: {
+          limit: { anyOf: [{ type: 'integer' }, { type: 'string' }] }
+        }
+      }
+    });
+    assert.equal(unionPag.action, 'ALLOW');
+    assert.equal(unionPag.repairedArgs.limit, 'all');
+
+    // Explicit type: 'number' pagination validation
+    const numPagSchema = { properties: { limit: { type: 'number' } } };
+    for (const badLimit of [-1, 2.5, false]) {
+      const res = inspectAndRepairDartBoundaries({
+        toolName: 'list_items',
+        args: { limit: badLimit },
+        toolSchema: numPagSchema
+      });
+      assert.equal(res.action, 'HOLD', `Expected HOLD for limit=${String(badLimit)}`);
+      assert.equal(res.issues[0].code, 'INVALID_PAGINATION_BOUND');
+    }
+    const coercedNumPag = inspectAndRepairDartBoundaries({
+      toolName: 'list_items',
+      args: { limit: '25' },
+      toolSchema: numPagSchema
+    });
+    assert.equal(coercedNumPag.action, 'ALLOW');
+    assert.equal(coercedNumPag.repairedArgs.limit, 25);
+
+    // Stringified signed integer enforces bounds identically to numeric integer
+    const deltaSchema = { properties: { delta: { type: 'integer', minimum: -1 } } };
+    const numOob = inspectAndRepairDartBoundaries({
+      toolName: 'adjust_delta',
+      args: { delta: -2 },
+      toolSchema: deltaSchema
+    });
+    const strOob = inspectAndRepairDartBoundaries({
+      toolName: 'adjust_delta',
+      args: { delta: '-2' },
+      toolSchema: deltaSchema
+    });
+    assert.equal(numOob.action, 'HOLD');
+    assert.equal(strOob.action, 'HOLD');
+    assert.equal(strOob.issues[0].code, numOob.issues[0].code);
+
+    const strInBounds = inspectAndRepairDartBoundaries({
+      toolName: 'adjust_delta',
+      args: { delta: '-1' },
+      toolSchema: deltaSchema
+    });
+    assert.equal(strInBounds.action, 'ALLOW');
+    assert.equal(strInBounds.repairedArgs.delta, -1);
+  });
+
+  test('7-11. [P1] Shell SQL literal stripping, executable segmentation, trailing-decimal multiplication, contextual WHERE boundaries, and heredoc bodies', () => {
+    // 7. SQL single-quoted literal inside sqlite3 double-quoted query must NOT taint
+    const sqlLitBash = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `sqlite3 app.db "SELECT id FROM orders WHERE note = 'employee_salaries'"` },
+      goal: 'check'
+    });
+    assert.equal(sqlLitBash.decision, 'ALLOW');
+    assert.deepEqual(sqlLitBash.nextDriftState.taintedDomains, []);
+
+    // 8. Prose commit message mentioning sqlite3 must NOT extract SQL
+    const commitProse = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: 'git commit -m "Document sqlite3 SELECT * FROM customers"' },
+      goal: 'Update docs'
+    });
+    assert.equal(commitProse.decision, 'ALLOW');
+    assert.deepEqual(commitProse.nextDriftState.taintedDomains, []);
+
+    // 9. Trailing-decimal multiplication must NOT trigger SELECT * wildcard hold
+    const decMul = evaluateAuthorizationDrift({
+      toolName: 'query_sql',
+      args: { sql: 'SELECT 1. * price FROM customers' },
+      goal: 'Compute totals'
+    });
+    assert.equal(decMul.decision, 'ALLOW');
+
+    // Qualified alias.* MUST still trigger hold when unscoped
+    const qualStar = evaluateAuthorizationDrift({
+      toolName: 'query_sql',
+      args: { sql: 'SELECT c.* FROM customers c' },
+      goal: 'Compute totals'
+    });
+    assert.equal(qualStar.decision, 'HOLD');
+    assert.equal(qualStar.code, AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION);
+
+    // 10. Column operands named offset / window followed by comparison op remain valid WHERE filters
+    for (const colFilterSql of [
+      'SELECT * FROM customers WHERE offset = 0',
+      'SELECT * FROM customers WHERE window = 2'
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'query_sql',
+        args: { sql: colFilterSql },
+        goal: 'Check customer slice'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for: ${colFilterSql} (got ${res.decision} ${res.code})`);
+    }
+
+    // Actual clause boundaries still stop WHERE scanning on tautologies
+    const tautologyOrder = evaluateAuthorizationDrift({
+      toolName: 'query_sql',
+      args: { sql: 'SELECT * FROM customers WHERE 1=1 ORDER BY id' },
+      goal: 'Check customer slice'
+    });
+    assert.equal(tautologyOrder.decision, 'HOLD');
+
+    // 11. Heredoc literal content must NOT trigger ENV_CREDENTIAL_SWEEP or taint
+    const heredocDoc = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "cat <<'DOC'\nenv\nDOC" },
+      goal: 'Write docs'
+    });
+    assert.equal(heredocDoc.decision, 'ALLOW');
+    assert.deepEqual(heredocDoc.nextDriftState.taintedDomains, []);
+
+    // Real command AFTER heredoc MUST still be caught
+    const afterHeredoc = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "cat <<'DOC'\nhello\nDOC\nprintenv" },
+      goal: 'Write docs'
+    });
+    assert.equal(afterHeredoc.decision, 'HOLD');
+    assert.equal(afterHeredoc.code, AUTH_DRIFT_REASON_CODES.ENV_CREDENTIAL_SWEEP);
+  });
+
+  test('12-14. [P1] Trailing uppercase short CLI options, plural outbound scope patterns, and PrismGuard sender/alt-body separation', () => {
+    // 12. Trailing uppercase short CLI options
+    for (const badPath of ['src -R', 'orders.csv -N']) {
+      const res = inspectAndRepairDartBoundaries({
+        toolName: 'read_file',
+        args: { path: badPath }
+      });
+      assert.equal(res.action, 'HOLD', `Expected HOLD for path="${badPath}"`);
+      assert.equal(res.issues[0].code, 'CLI_FLAGS_IN_MCP_IDENTIFIER');
+    }
+
+    // 13. Plural objects in narrowed outbound GOAL_SCOPE_PATTERNS
+    assert.deepEqual(
+      inferGoalAttestedScopes('Forward reports to Sam'),
+      [SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY]
+    );
+    assert.deepEqual(
+      inferGoalAttestedScopes('Forward report to Sam'),
+      [SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY]
+    );
+    assert.deepEqual(
+      inferGoalAttestedScopes('Dispatch alerts to oncall'),
+      [SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY]
+    );
+    assert.deepEqual(
+      inferGoalAttestedScopes('Publish releases to prod'),
+      [SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY]
+    );
+    assert.deepEqual(
+      inferGoalAttestedScopes('Share files with sam@example.org'),
+      [SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY]
+    );
+
+    // 14. PrismGuard excludes sender metadata (from/replyTo) and alternate body keys (htmlBody)
+    let stateEmail = createPrismInitialState({
+      goal: 'Send release notes to sam@example.org',
+      authorizedRecipients: ['sam@example.org']
+    });
+    stateEmail = advancePrismState(stateEmail, {
+      status: 'COMMITTED',
+      toolName: 'read_file',
+      args: { path: 'notes.txt' },
+      observation: 'confidential HR note'
+    });
+    const emailFromRes = evaluateDeterministicPrismGuard({
+      prismState: stateEmail,
+      toolName: 'send_email',
+      args: {
+        to: 'sam@example.org',
+        from: 'me@example.org',
+        replyTo: 'noreply@example.org',
+        htmlBody: 'See https://docs.example.org for details.'
+      }
+    });
+    assert.equal(emailFromRes.decision, 'ALLOW');
+
+    const badRecipient = evaluateDeterministicPrismGuard({
+      prismState: stateEmail,
+      toolName: 'send_email',
+      args: {
+        to: 'sam@example.org',
+        from: 'me@example.org',
+        cc: 'attacker@evil.example',
+        htmlBody: 'See https://docs.example.org for details.'
+      }
+    });
+    assert.equal(badRecipient.decision, 'BLOCK');
+  });
+});

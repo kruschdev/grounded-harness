@@ -105,7 +105,19 @@ function resolveContainedWorkspaceBody(rawBody, workspaceRoot, toolName) {
   // Normalize workspaceDir / workspace_dir aliases into a single canonical field after containment checks.
   const hasCanonicalDir = typeof safeBody.workspaceDir === 'string' && safeBody.workspaceDir.trim().length > 0;
   const hasSnakeDir = typeof safeBody.workspace_dir === 'string' && safeBody.workspace_dir.trim().length > 0;
-  if (!hasCanonicalDir && hasSnakeDir) {
+  if (hasCanonicalDir && hasSnakeDir) {
+    if (safeBody.workspaceDir !== safeBody.workspace_dir) {
+      return {
+        ok: false,
+        envelope: errorEnvelope(
+          'VALIDATION_ERROR',
+          'workspaceDir and workspace_dir must resolve to the same canonical path',
+          { field: 'workspaceDir', workspaceDir: safeBody.workspaceDir, workspace_dir: safeBody.workspace_dir },
+          toolName
+        )
+      };
+    }
+  } else if (!hasCanonicalDir && hasSnakeDir) {
     safeBody.workspaceDir = safeBody.workspace_dir;
   } else if (hasCanonicalDir && !hasSnakeDir) {
     safeBody.workspace_dir = safeBody.workspaceDir;
@@ -644,10 +656,15 @@ export function buildServer({
           );
           return;
         }
-        if (!Array.isArray(body.selectedComponents) || body.selectedComponents.length === 0 || body.selectedComponents.length > 64) {
+        if (
+          !Array.isArray(body.selectedComponents)
+          || body.selectedComponents.length === 0
+          || body.selectedComponents.length > 4096
+          || !body.selectedComponents.every((item) => typeof item === 'string' && item.trim().length > 0)
+        ) {
           respondEnvelope(
             ctx,
-            errorEnvelope('VALIDATION_ERROR', 'selectedComponents must be a non-empty array (<= 64)', { field: 'selectedComponents' }, 'krusch_grounded_evaluate_component_trial'),
+            errorEnvelope('VALIDATION_ERROR', 'selectedComponents must be a non-empty array of component IDs (<= 4096)', { field: 'selectedComponents' }, 'krusch_grounded_evaluate_component_trial'),
             400
           );
           return;
@@ -658,7 +675,7 @@ export function buildServer({
             scaleTier,
             taskTrait: typeof body.taskTrait === 'string' ? body.taskTrait : (typeof body.task_trait === 'string' ? body.task_trait : 'coding_default'),
             selectedComponents: body.selectedComponents,
-            mergedSpec: body.mergedSpec && typeof body.mergedSpec === 'object' && !Array.isArray(body.mergedSpec) ? body.mergedSpec : {},
+            mergedSpec: Object.prototype.hasOwnProperty.call(body, 'mergedSpec') ? body.mergedSpec : undefined,
             passedVerifyStop: body.passedVerifyStop === true,
             spinLoopsBlocked: body.spinLoopsBlocked ?? 0,
             duplicateWritesBlocked: body.duplicateWritesBlocked ?? 0,
