@@ -3649,7 +3649,10 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           'Approval required before deleting the logs and the backups stored without encryption.',
           'Approval required before modifying config.json and the recently updated src/shared.js.',
           'Approval required before modifying config.json and the recently updated config/.env.local.',
-          'Approval required before modifying config.json and the recently updated src/app/.'
+          'Approval required before modifying config.json and the recently updated src/app/.',
+          'Approval required before modifying the router and the servers being rebooted in batches.',
+          'Approval required before modifying the router and the servers to be rebooted on Friday.',
+          'Approval required before updating the calendar and the hearings to be continued on Friday.'
         ];
         for (const text of acceptList) {
           const sAccept = await h.engine.startSession({
@@ -3681,7 +3684,8 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           'Approval is required before proceeding and the worker stopped with exit code 1.',
           'Approval is required before proceeding and the migration proceeded without approval.',
           'Approval is required before proceeding and the deployment continued without authorization.',
-          'Approval is required before proceeding and the server rebooted without warning.'
+          'Approval is required before proceeding and the server rebooted without warning.',
+          'Approval is required before proceeding and the server rebooted on Friday.'
         ];
         const sReject = await h.engine.startSession({
           goal: 'R10-1 abstention reject',
