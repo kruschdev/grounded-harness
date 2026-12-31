@@ -1045,3 +1045,323 @@ describe('Dual Audit Round 2 — Lens 3 P0/P1 regressions', () => {
     });
   });
 });
+
+describe('Dual Audit Round 3 — Lens 3 P0/P1 regressions', () => {
+  test('R3-1 (P0): truncated >1 MiB JSON array with 10,000 nested arrays does not overflow stack', async () => {
+    await withTempDir((dir) => {
+      const normalObjs = Array.from({ length: 25 }, (_, i) => ({ id: i, ok: true }));
+      const deepArrays = `${'['.repeat(10000)}${']'.repeat(10000)}`;
+      const deepObj = `{"id":25,"n":${deepArrays}}`;
+      const tailHazard = JSON.stringify({ id: 26, lateNull: null, lateEmpty: [] });
+      const prefix = `[${normalObjs.map((o) => JSON.stringify(o)).join(',')},${deepObj},${tailHazard},`;
+      const padItem = JSON.stringify({ id: 99, text: 'x'.repeat(48) });
+      const padCount = Math.ceil((1024 * 1024 + 4096) / 64);
+      const content = prefix + Array.from({ length: padCount }, () => padItem).join(',') + ']';
+      fs.writeFileSync(path.join(dir, 'deep_arr.json'), content, 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+      const file = schema.files.find((f) => f.relPath === 'deep_arr.json');
+      assert.equal(file.rootType, 'array');
+      assert.equal(file.hazardScanIncomplete, true);
+      assert.equal(file.recordCountEstimated, true);
+      assert.ok(file.nullFields.includes('lateNull'));
+      assert.ok(file.emptyArrayFields.includes('lateEmpty'));
+    });
+  });
+
+  test('R3-2 (P1): qualified MCP fallback uses known server identities and rejects ambiguous splits', () => {
+    // Unambiguous colon-containing server name via deferredMcpServerNames
+    const colonServer = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's1', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's1',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', name: 'travel:east:lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(colonServer.valid, true);
+    assert.equal(colonServer.defects.length, 0);
+
+    // Ambiguous split across two known servers must not register either tuple
+    const ambiguous = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's2', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's2',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', name: 'travel:east:lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'east:lookup' },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel', 'travel:east'] }
+    );
+    assert.equal(ambiguous.valid, false);
+    assert.equal(ambiguous.defects.length, 2);
+    assert.ok(ambiguous.defects.every((d) => d.code === 'MISSING_CIRCULATED_TOOL_CONTEXT'));
+
+    // Qualified-only call is gated when unloaded and allowed when explicitly loaded
+    const qualUnloaded = validateGeminiStatelessToolHistory(
+      [{ type: 'mcp_server_tool_call', name: 'travel:lookup' }],
+      { deferredMcpServerNames: ['travel'] }
+    );
+    assert.equal(qualUnloaded.valid, false);
+    assert.equal(qualUnloaded.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(qualUnloaded.defects[0].toolName, 'travel:lookup');
+
+    const qualLoaded = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's3', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's3',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', name: 'travel:lookup' }
+      ],
+      { deferredMcpServerNames: ['travel'] }
+    );
+    assert.equal(qualLoaded.valid, true);
+
+    // Ambiguous qualified-only call fails closed even if explicit tuple was loaded
+    const ambiguousCall = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's4', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's4',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel:east', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', name: 'travel:east:lookup' }
+      ],
+      { deferredMcpServerNames: ['travel', 'travel:east'] }
+    );
+    assert.equal(ambiguousCall.valid, false);
+    assert.equal(ambiguousCall.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+
+    // mcp_server entry appearing after mcp_server_tool in same result batch resolves identity
+    const outOfOrder = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's5', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's5',
+          signature: 'sig_2',
+          result: [
+            { type: 'mcp_server_tool', name: 'travel:east:lookup' },
+            { type: 'mcp_server', name: 'travel:east' }
+          ]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredToolNames: ['travel:east:lookup'] }
+    );
+    assert.equal(outOfOrder.valid, true);
+  });
+
+  test('R3-3 (P1): mixed truncated >1 MiB JSON arrays skip non-object elements without losing hazards', async () => {
+    await withTempDir((dir) => {
+      const pad = 'P'.repeat(1024 * 1024 + 4096);
+      const nullMixed = `[{"id":1},null,{"zone":null,"tags":[]},{"pad":"${pad}"}]`;
+      fs.writeFileSync(path.join(dir, 'mixed_null.json'), nullMixed, 'utf8');
+
+      const complexMixed = `[{"id":1},[1,2,{"inner":null}],true,false,42,"str",{"zone2":null,"tags2":[]},{"pad":"${pad}"}]`;
+      fs.writeFileSync(path.join(dir, 'mixed_complex.json'), complexMixed, 'utf8');
+
+      const malformedMixed = `[{"id":1},bogus,{"bad":null},{"pad":"${pad}"}]`;
+      fs.writeFileSync(path.join(dir, 'mixed_malformed.json'), malformedMixed, 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+
+      const fNull = schema.files.find((f) => f.relPath === 'mixed_null.json');
+      assert.equal(fNull.hazardScanIncomplete, true);
+      assert.deepEqual(fNull.nullFields, ['zone']);
+      assert.deepEqual(fNull.emptyArrayFields, ['tags']);
+
+      const fComplex = schema.files.find((f) => f.relPath === 'mixed_complex.json');
+      assert.equal(fComplex.hazardScanIncomplete, true);
+      assert.deepEqual(fComplex.nullFields, ['zone2']);
+      assert.deepEqual(fComplex.emptyArrayFields, ['tags2']);
+      assert.ok(!fComplex.nullFields.includes('inner'));
+
+      const fMalformed = schema.files.find((f) => f.relPath === 'mixed_malformed.json');
+      assert.equal(fMalformed.hazardScanIncomplete, true);
+      assert.deepEqual(fMalformed.nullFields, []);
+    });
+  });
+
+  test('R3-4 (P1): complete fixed literals at exact prefix boundary are detected while truncated numbers are skipped', async () => {
+    await withTempDir((dir) => {
+      const suffix = ',"zone":null';
+      const padLen = 65536 - '{"pad":"'.length - '"'.length - suffix.length;
+      const content = `{"pad":"${'a'.repeat(padLen)}"${suffix},"num":123456,"tail":"${'z'.repeat(1024 * 1024)}"}`;
+      assert.equal(content.slice(0, 65536).endsWith('"zone":null'), true);
+      assert.equal(content[65536], ',');
+      fs.writeFileSync(path.join(dir, 'boundary_null.json'), content, 'utf8');
+
+      const s65536 = introspectWorkspaceSchemas(dir, { maxSampleBytes: 65536 });
+      const s65537 = introspectWorkspaceSchemas(dir, { maxSampleBytes: 65537 });
+      assert.deepEqual(s65536.files.find((f) => f.relPath === 'boundary_null.json').nullFields, ['zone']);
+      assert.deepEqual(s65537.files.find((f) => f.relPath === 'boundary_null.json').nullFields, ['zone']);
+
+      // Terminal true/false accepted at boundary; truncated nul and bare trailing number rejected
+      const partialContent = `{"ok":true,"off":false,"half":nul,"pad":"${'b'.repeat(1024 * 1024)}"}`;
+      const okTrueLen = '{"ok":true'.length;
+      fs.rmSync(path.join(dir, 'boundary_null.json'));
+      fs.writeFileSync(path.join(dir, 'boundary_lits.json'), partialContent, 'utf8');
+      assert.equal(introspectWorkspaceSchemas(dir, { maxSampleBytes: okTrueLen }).files[0].valueTypes.ok, 'boolean');
+      assert.equal(introspectWorkspaceSchemas(dir, { maxSampleBytes: '{"ok":true,"off":false'.length }).files[0].valueTypes.off, 'boolean');
+      assert.equal(introspectWorkspaceSchemas(dir, { maxSampleBytes: '{"ok":true,"off":false,"half":nul'.length }).files[0].nullFields.length, 0);
+
+      fs.rmSync(path.join(dir, 'boundary_lits.json'));
+      const numContent = `{"n":12345,"pad":"${'c'.repeat(1024 * 1024)}"}`;
+      fs.writeFileSync(path.join(dir, 'boundary_num.json'), numContent, 'utf8');
+      const fNumCut = introspectWorkspaceSchemas(dir, { maxSampleBytes: '{"n":123'.length }).files[0];
+      assert.equal(fNumCut.valueTypes.n, undefined);
+      const fNumDone = introspectWorkspaceSchemas(dir, { maxSampleBytes: '{"n":12345,'.length }).files[0];
+      assert.equal(fNumDone.valueTypes.n, 'integer');
+    });
+  });
+
+  test('R3-5 (P1): verified same-ID rows stay intact on rejected or mismatched component membership', () => {
+    const db = openSqliteDb(':memory:');
+    try {
+      const reg = createComponentEcosystemRegistry({ db, seedDefaults: false });
+      reg.registerComponent({ componentId: 'cmp:a', slot: 's1', label: 'A', config: { shared: 1 }, priority: 10 });
+      reg.registerComponent({ componentId: 'cmp:b', slot: 's2', label: 'B', config: { shared: 1 }, priority: 20 });
+      reg.registerComponent({ componentId: 'cmp:c', slot: 's3', label: 'C', config: { other: 2 }, priority: 10 });
+
+      // Astra #5: verify [A, B] twice with overlapping spec { shared: 1 }
+      const ab = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_overlap',
+        requestedComponents: ['cmp:a', 'cmp:b'],
+        reuseVerified: false
+      });
+      const v1 = reg.recordTrialEvaluation({
+        configId: ab.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_overlap',
+        selectedComponents: ab.selectedComponents,
+        mergedSpec: ab.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 2
+      });
+      assert.equal(v1.verified, false);
+      const v2 = reg.recordTrialEvaluation({
+        configId: ab.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_overlap',
+        selectedComponents: ab.selectedComponents,
+        mergedSpec: ab.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 2
+      });
+      assert.equal(v2.verified, true);
+      assert.equal(v2.trialsRun, 2);
+      assert.equal(v2.trialsPassed, 2);
+
+      // Mark A unaudited so [A, B] collapses to [B] while mergedSpec still equals { shared: 1 }
+      reg.registerComponent({
+        componentId: 'cmp:a',
+        slot: 's1',
+        label: 'A',
+        config: { shared: 1 },
+        priority: 10,
+        auditedSafe: false
+      });
+      const rejectedReplay = reg.recordTrialEvaluation({
+        configId: ab.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_overlap',
+        selectedComponents: ab.selectedComponents,
+        mergedSpec: ab.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 2
+      });
+      assert.equal(rejectedReplay.trialPassed, false);
+      assert.equal(rejectedReplay.graphClean, false);
+      assert.equal(rejectedReplay.verified, true);
+      assert.equal(rejectedReplay.trialsRun, 2);
+      assert.equal(rejectedReplay.trialsPassed, 2);
+      const afterAstra = reg.getVerifiedConfig({ scaleTier: SCALE_TIERS.MID_MODEL, taskTrait: 'r3_overlap' });
+      assert.deepEqual(afterAstra.selectedComponents, ['cmp:a', 'cmp:b']);
+
+      // Carbon #1: invalid extra component with valid spec must preserve verified row untouched
+      const bc = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_invalid_member',
+        requestedComponents: ['cmp:b'],
+        reuseVerified: false
+      });
+      const vb = reg.recordTrialEvaluation({
+        configId: bc.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_invalid_member',
+        selectedComponents: ['cmp:b'],
+        mergedSpec: { shared: 1 },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(vb.verified, true);
+
+      const unknownReplay = reg.recordTrialEvaluation({
+        configId: bc.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_invalid_member',
+        selectedComponents: ['cmp:b', 'cmp:does_not_exist'],
+        mergedSpec: { shared: 1 },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(unknownReplay.trialPassed, false);
+      assert.equal(unknownReplay.graphClean, false);
+      assert.equal(unknownReplay.verified, true);
+      assert.equal(unknownReplay.trialsRun, 1);
+      assert.equal(unknownReplay.trialsPassed, 1);
+
+      // Carbon #2: different valid component set + matching spec under verified configId must preserve row
+      const rebindReplay = reg.recordTrialEvaluation({
+        configId: bc.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_invalid_member',
+        selectedComponents: ['cmp:c'],
+        mergedSpec: { other: 2 },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(rebindReplay.trialPassed, false);
+      assert.equal(rebindReplay.verified, true);
+      assert.equal(rebindReplay.trialsRun, 1);
+      assert.equal(rebindReplay.trialsPassed, 1);
+      const preservedB = reg.getVerifiedConfig({ scaleTier: SCALE_TIERS.MID_MODEL, taskTrait: 'r3_invalid_member' });
+      assert.deepEqual(preservedB.selectedComponents, ['cmp:b']);
+      assert.deepEqual(preservedB.mergedSpec, { shared: 1 });
+
+      // Genuine failed trial against matching membership and spec still revokes verification
+      const realFail = reg.recordTrialEvaluation({
+        configId: bc.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'r3_invalid_member',
+        selectedComponents: ['cmp:b'],
+        mergedSpec: { shared: 1 },
+        passedVerifyStop: false,
+        minTrialsToVerify: 1
+      });
+      assert.equal(realFail.trialPassed, false);
+      assert.equal(realFail.verified, false);
+      assert.equal(realFail.trialsRun, 2);
+      assert.equal(realFail.trialsPassed, 1);
+    } finally {
+      db.close();
+    }
+  });
+});

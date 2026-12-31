@@ -535,8 +535,14 @@ function extractTopLevelJsonObjectPrefixFields(text) {
         if (valEnd === -1) break;
         const rawVal = text.slice(valStart, valEnd);
         const delim = text[valEnd];
-        if (rawVal[0] !== '"' && rawVal[0] !== '{' && rawVal[0] !== '[' && (valEnd >= text.length || !/[\s,}]/.test(delim))) {
-            break;
+        const isFixedLiteral = rawVal === 'null' || rawVal === 'true' || rawVal === 'false';
+        const isSelfDelimited = rawVal[0] === '"' || rawVal[0] === '{' || rawVal[0] === '[';
+        if (!isSelfDelimited) {
+            if (isFixedLiteral) {
+                if (valEnd < text.length && !/[\s,}]/.test(delim)) break;
+            } else if (valEnd >= text.length || !/[\s,}]/.test(delim)) {
+                break;
+            }
         }
 
         const inPreview = !seenKeys.has(key) && topLevelKeys.length < MAX_COLUMNS;
@@ -589,38 +595,46 @@ function extractTopLevelJsonObjectPrefixFields(text) {
 
 function extractLeadingJsonObjectsFromPrefix(sampleText, maxObjects = Infinity) {
     const objects = [];
-    let i = sampleText.search(/\S/);
-    if (i < 0 || sampleText[i] !== '[') return objects;
-    i += 1;
+    let consumedBytes = 0;
+    let i = skipJsonWhitespace(sampleText, 0);
+    if (i >= sampleText.length || sampleText[i] !== '[') {
+        return { objects, consumedBytes };
+    }
+    i = skipJsonWhitespace(sampleText, i + 1);
+    let expectValue = true;
 
     while (i < sampleText.length && objects.length < maxObjects) {
-        while (i < sampleText.length && /[\s,]/.test(sampleText[i])) i += 1;
-        if (i >= sampleText.length || sampleText[i] !== '{') break;
-        const start = i;
-        let depth = 0;
-        let inString = false;
-        let escaped = false;
-        let end = -1;
-        for (let j = start; j < sampleText.length; j += 1) {
-            const ch = sampleText[j];
-            if (inString) {
-                if (escaped) escaped = false;
-                else if (ch === '\\') escaped = true;
-                else if (ch === '"') inString = false;
-                continue;
-            }
-            if (ch === '"') inString = true;
-            else if (ch === '{') depth += 1;
-            else if (ch === '}') {
-                depth -= 1;
-                if (depth === 0) { end = j + 1; break; }
-            }
+        const ch = sampleText[i];
+        if (ch === ']') break;
+        if (!expectValue) {
+            if (ch !== ',') break;
+            i = skipJsonWhitespace(sampleText, i + 1);
+            expectValue = true;
+            continue;
         }
+        const start = i;
+        const end = scanJsonValueEnd(sampleText, start);
         if (end === -1) break;
-        try { objects.push(JSON.parse(sampleText.slice(start, end))); } catch { break; }
-        i = end;
+        const slice = sampleText.slice(start, end);
+        if (ch === '{') {
+            try {
+                const parsed = JSON.parse(slice);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    objects.push(parsed);
+                    consumedBytes += Buffer.byteLength(slice, 'utf8') + 1;
+                }
+            } catch {
+                break;
+            }
+        } else if (ch !== '"' && ch !== '[') {
+            const isFixedLiteral = slice === 'null' || slice === 'true' || slice === 'false';
+            const isNumber = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(slice);
+            if (!isFixedLiteral && !isNumber) break;
+        }
+        i = skipJsonWhitespace(sampleText, end);
+        expectValue = false;
     }
-    return objects;
+    return { objects, consumedBytes };
 }
 
 function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuffer) {
@@ -743,7 +757,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
     } catch {
         const trimmed = text.trimStart();
         if (trimmed.startsWith('[')) {
-            const sampleObjs = extractLeadingJsonObjectsFromPrefix(trimmed, Infinity);
+            const { objects: sampleObjs, consumedBytes } = extractLeadingJsonObjectsFromPrefix(trimmed, Infinity);
             const {
                 topLevelKeys,
                 valueTypes,
@@ -751,9 +765,6 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 emptyArrayFields,
                 wildcardCandidateFields
             } = summarizeObjectsSchema(sampleObjs);
-            const consumedBytes = sampleObjs.length > 0
-                ? sampleObjs.reduce((acc, obj) => acc + Buffer.byteLength(JSON.stringify(obj), 'utf8') + 1, 0)
-                : 0;
             const avgBytes = sampleObjs.length > 0 ? Math.max(16, consumedBytes / sampleObjs.length) : 256;
             const estCount = sampleObjs.length > 0 ? Math.max(sampleObjs.length, Math.round(fileSize / avgBytes)) : 0;
             return {

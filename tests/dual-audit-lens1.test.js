@@ -864,7 +864,8 @@ describe('Dual-Audit Lens 1 Round 2 P0/P1 Regressions', () => {
           assistant_text: 'Done.',
           current_file_digests: { 'a.js': 'new' }
         });
-        assert.equal(driftStop.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        // Round 3 Fix 8: drift merge checks mutation_rev + file_digests_json and retries against fresh pending_diffs_count=1 (Gate 1 FORCE_VERIFY, drift still persisted).
+        assert.equal(driftStop.data.action, 'FORCE_VERIFY');
         const dmRow = hB.db.queryOne('SELECT committed_mutations, drift_state_json FROM grounded_sessions WHERE session_id = ?', ['r2_drift_merge']);
         const dmDrift = JSON.parse(dmRow.drift_state_json);
         assert.equal(Number(dmRow.committed_mutations), 1);
@@ -1274,6 +1275,631 @@ describe('Dual-Audit Lens 1 Round 2 P0/P1 Regressions', () => {
         assert.equal(
           normalizeCodeSnippetForHash('echo $((1<<2))\n# comment one\necho hi', 'command'),
           normalizeCodeSnippetForHash('echo $((1<<2))\n# comment two\necho hi', 'command')
+        );
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
+});
+
+describe('Dual-Audit Lens 1 Round 3 P0/P1 Regressions', () => {
+  it('R3-1 & R3-2: generation carried across async Prism handoff & recursive retries; signature outcome lookup fenced', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        // R3-1a: session restarted during async Prism evaluation returns CONFLICT without touching replacement session
+        await hA.engine.startSession({
+          session_id: 'r3_prism_gen',
+          goal: 'Prism generation race',
+          model: 'gemini-4-argon',
+          enable_prism_guard: true
+        });
+        const asyncRes = await hA.engine.interceptToolCallAsync({
+          session_id: 'r3_prism_gen',
+          step: 1,
+          tool_name: 'update_item',
+          args: { id: 1, val: 'a' },
+          mutating: true,
+          enable_prism_guard: true,
+          prism_endpoint: 'http://127.0.0.1:1/v1/chat/completions',
+          fetchImpl: async () => {
+            await hB.engine.startSession({
+              session_id: 'r3_prism_gen',
+              goal: 'Replacement session',
+              model: 'gemini-4-argon'
+            });
+            return new Response(
+              JSON.stringify({ choices: [{ logprobs: { content: [{ top_logprobs: [{ token: 'no', logprob: -0.01 }] }] } }] }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+        });
+        assert.equal(asyncRes.ok, false);
+        assert.equal(asyncRes.error.code, 'CONFLICT');
+        assert.equal(
+          Number(hB.db.queryOne('SELECT COUNT(*) AS cnt FROM grounded_events WHERE session_id = ?', ['r3_prism_gen']).cnt),
+          0
+        );
+
+        // R3-1b: session restarted between failed memo snapshot check and recursive retry returns CONFLICT
+        await hA.engine.startSession({
+          session_id: 'r3_memo_retry_gen',
+          goal: 'Memo retry gen race',
+          model: 'gemini-4-argon'
+        });
+        const mr1 = hA.engine.interceptToolCall({ session_id: 'r3_memo_retry_gen', step: 1, tool_name: 'read_item', args: { p: 'x' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: 'r3_memo_retry_gen', event_id: mr1.data.event_id, ok: true, result_preview: 'old' });
+        const origTxnMemo = hA.db.transaction.bind(hA.db);
+        let didRestartMemo = false;
+        hA.db.transaction = (fn) => {
+          if (!didRestartMemo) {
+            didRestartMemo = true;
+            // First bump outcome_seq/mutation_rev to force recursive retry, then restart on second queryOne
+            hB.db.run('UPDATE grounded_sessions SET mutation_rev = mutation_rev + 1 WHERE session_id = ?', ['r3_memo_retry_gen']);
+          }
+          return origTxnMemo(fn);
+        };
+        const origLoadQuery = hA.db.queryOne.bind(hA.db);
+        let queryCount = 0;
+        let didRestartAfterRetry = false;
+        hA.db.queryOne = (sql, params) => {
+          const res = origLoadQuery(sql, params);
+          if (didRestartMemo && !didRestartAfterRetry && sql.includes('FROM grounded_sessions')) {
+            queryCount += 1;
+            if (queryCount >= 2) {
+              didRestartAfterRetry = true;
+              hB.db.run(
+                "UPDATE grounded_sessions SET session_generation = 'gen_replaced', mutation_rev = 0, outcome_seq = 0 WHERE session_id = ?",
+                ['r3_memo_retry_gen']
+              );
+              hB.db.run('DELETE FROM grounded_events WHERE session_id = ?', ['r3_memo_retry_gen']);
+            }
+          }
+          return res;
+        };
+        const memoRetryConflict = hA.engine.interceptToolCall({
+          session_id: 'r3_memo_retry_gen',
+          step: 2,
+          tool_name: 'read_item',
+          args: { p: 'x' },
+          mutating: false
+        });
+        hA.db.transaction = origTxnMemo;
+        hA.db.queryOne = origLoadQuery;
+        assert.equal(memoRetryConflict.ok, false);
+        assert.equal(memoRetryConflict.error.code, 'CONFLICT');
+
+        // R3-1c: session restarted between verifyStop completion snapshot change and recursive retry returns CONFLICT
+        await hA.engine.startSession({
+          session_id: 'r3_stop_retry_gen',
+          goal: 'Stop retry gen race',
+          model: 'gemini-4-argon'
+        });
+        const origTxnStop = hA.db.transaction.bind(hA.db);
+        const origStopQuery = hA.db.queryOne.bind(hA.db);
+        let stopTriggered = false;
+        let stopRestarted = false;
+        let inStopTxn = false;
+        hA.db.transaction = (fn) => {
+          inStopTxn = true;
+          if (!stopTriggered) {
+            stopTriggered = true;
+            hB.db.run('UPDATE grounded_sessions SET mutation_rev = mutation_rev + 1 WHERE session_id = ?', ['r3_stop_retry_gen']);
+          }
+          try {
+            return origTxnStop(fn);
+          } finally {
+            inStopTxn = false;
+          }
+        };
+        hA.db.queryOne = (sql, params) => {
+          if (stopTriggered && !inStopTxn && !stopRestarted && sql.includes('FROM grounded_sessions')) {
+            stopRestarted = true;
+            hB.db.run(
+              "UPDATE grounded_sessions SET session_generation = 'gen_stop_replaced', status = 'ACTIVE', mutation_rev = 0 WHERE session_id = ?",
+              ['r3_stop_retry_gen']
+            );
+          }
+          return origStopQuery(sql, params);
+        };
+        const stopConflict = hA.engine.verifyStop({ session_id: 'r3_stop_retry_gen', assistant_text: 'Done.' });
+        hA.db.transaction = origTxnStop;
+        hA.db.queryOne = origStopQuery;
+        assert.equal(stopConflict.ok, false);
+        assert.equal(stopConflict.error.code, 'CONFLICT');
+        assert.equal(
+          hB.db.queryOne('SELECT status FROM grounded_sessions WHERE session_id = ?', ['r3_stop_retry_gen']).status,
+          'ACTIVE'
+        );
+
+        // R3-2: signature-based outcome lookup rejects missing generation and mismatched generation
+        const s2Old = await hA.engine.startSession({
+          session_id: 'r3_sig_gen',
+          goal: 'Original session',
+          model: 'gemini-4-argon'
+        });
+        const oldRead = hA.engine.interceptToolCall({ session_id: 'r3_sig_gen', step: 1, tool_name: 'read_item', args: { p: 'same' }, mutating: false });
+        assert.ok(s2Old.data.session_generation);
+        assert.equal(oldRead.data.session_generation, s2Old.data.session_generation);
+
+        const s2New = await hB.engine.startSession({
+          session_id: 'r3_sig_gen',
+          goal: 'Replacement session',
+          model: 'gemini-4-argon'
+        });
+        const newRead = hB.engine.interceptToolCall({ session_id: 'r3_sig_gen', step: 1, tool_name: 'read_item', args: { p: 'same' }, mutating: false });
+        const noGenOut = hA.engine.recordToolOutcome({
+          session_id: 'r3_sig_gen',
+          call_signature: oldRead.data.call_signature,
+          ok: true,
+          result_preview: 'old_poison'
+        });
+        assert.equal(noGenOut.ok, false);
+        assert.equal(noGenOut.error.code, 'VALIDATION_ERROR');
+        const staleGenOut = hA.engine.recordToolOutcome({
+          session_id: 'r3_sig_gen',
+          session_generation: s2Old.data.session_generation,
+          call_signature: oldRead.data.call_signature,
+          ok: true,
+          result_preview: 'old_poison'
+        });
+        assert.equal(staleGenOut.ok, false);
+        assert.equal(staleGenOut.error.code, 'CONFLICT');
+        assert.equal(
+          hB.db.queryOne('SELECT status FROM grounded_events WHERE event_id = ?', [newRead.data.event_id]).status,
+          'PENDING'
+        );
+        // Valid matching generation succeeds
+        const validSigOut = hB.engine.recordToolOutcome({
+          session_id: 'r3_sig_gen',
+          session_generation: s2New.data.session_generation,
+          call_signature: newRead.data.call_signature,
+          ok: true,
+          result_preview: 'fresh_val'
+        });
+        assert.equal(validSigOut.ok, true);
+        assert.equal(validSigOut.data.status, 'COMMITTED');
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R3-3 & R3-4: strict empty/unmatched/ambiguous reconciliation binding and unresolved UNKNOWN_COMMIT admission check', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        // R3-3a: explicit unmatched signature at intercept persists empty binding and cannot promote B
+        const s3 = await hA.engine.startSession({ goal: 'Strict reconciliation', model: 'gemini-4-argon' });
+        const sid3 = s3.data.session_id;
+        const wA = hA.engine.interceptToolCall({ session_id: sid3, step: 1, tool_name: 'write_a', args: { id: 'A' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid3, event_id: wA.data.event_id, unknown_commit: true });
+        const recA = hA.engine.interceptToolCall({ session_id: sid3, step: 2, tool_name: 'read_a', args: { id: 'A' }, mutating: false, reconciled_call_signature: wA.data.call_signature });
+        hA.engine.recordToolOutcome({ session_id: sid3, event_id: recA.data.event_id, ok: true, reconciled_outcome: 'NOT_APPLIED' });
+
+        const wB = hA.engine.interceptToolCall({ session_id: sid3, step: 3, tool_name: 'write_b', args: { id: 'B' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid3, event_id: wB.data.event_id, unknown_commit: true });
+        const badRec = hA.engine.interceptToolCall({ session_id: sid3, step: 4, tool_name: 'read_b', args: { id: 'staleA' }, mutating: false, reconciled_call_signature: wA.data.call_signature });
+        hA.engine.recordToolOutcome({ session_id: sid3, event_id: badRec.data.event_id, ok: true, reconciled_outcome: 'ALREADY_APPLIED' });
+        assert.equal(hA.db.queryOne('SELECT status FROM grounded_events WHERE event_id = ?', [wB.data.event_id]).status, 'UNKNOWN_COMMIT');
+
+        // R3-3b: read intercepted before write became UNKNOWN_COMMIT cannot promote that write
+        const s3b = await hA.engine.startSession({ goal: 'Early read binding', model: 'gemini-4-argon' });
+        const sid3b = s3b.data.session_id;
+        const wPending = hA.engine.interceptToolCall({ session_id: sid3b, step: 1, tool_name: 'write_x', args: { id: 'X' }, mutating: true });
+        const earlyRead = hA.engine.interceptToolCall({ session_id: sid3b, step: 2, tool_name: 'read_x', args: { id: 'X' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid3b, event_id: wPending.data.event_id, unknown_commit: true });
+        hA.engine.recordToolOutcome({ session_id: sid3b, event_id: earlyRead.data.event_id, ok: true, reconciled_outcome: 'ALREADY_APPLIED' });
+        assert.equal(hA.db.queryOne('SELECT status FROM grounded_events WHERE event_id = ?', [wPending.data.event_id]).status, 'UNKNOWN_COMMIT');
+
+        // R3-3c: initially ambiguous read (two UC writes) requires explicit reconciled_call_signature even after one is cleared
+        const s3c = await hA.engine.startSession({ goal: 'Ambiguous read binding', model: 'gemini-4-argon' });
+        const sid3c = s3c.data.session_id;
+        const w1 = hA.engine.interceptToolCall({ session_id: sid3c, step: 1, tool_name: 'write_1', args: { id: 1 }, mutating: true });
+        const w2 = hA.engine.interceptToolCall({ session_id: sid3c, step: 2, tool_name: 'write_2', args: { id: 2 }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid3c, event_id: w1.data.event_id, unknown_commit: true });
+        hA.engine.recordToolOutcome({ session_id: sid3c, event_id: w2.data.event_id, unknown_commit: true });
+        const ambRead = hA.engine.interceptToolCall({ session_id: sid3c, step: 3, tool_name: 'read_amb', args: { q: 1 }, mutating: false });
+        const clearW1 = hA.engine.interceptToolCall({ session_id: sid3c, step: 4, tool_name: 'read_1', args: { q: 2 }, mutating: false, reconciled_call_signature: w1.data.call_signature });
+        hA.engine.recordToolOutcome({ session_id: sid3c, event_id: clearW1.data.event_id, ok: true, reconciled_outcome: 'NOT_APPLIED' });
+        hA.engine.recordToolOutcome({ session_id: sid3c, event_id: ambRead.data.event_id, ok: true, reconciled_outcome: 'ALREADY_APPLIED' });
+        assert.equal(hA.db.queryOne('SELECT status FROM grounded_events WHERE event_id = ?', [w2.data.event_id]).status, 'UNKNOWN_COMMIT');
+
+        // R3-4: UNKNOWN_COMMIT followed by duplicate FAILED still holds third write; concurrent UNKNOWN_COMMIT held inside admission txn
+        const s4 = await hA.engine.startSession({ goal: 'UC retry hold', model: 'gemini-4-argon', max_duplicate_writes: 2 });
+        const sid4 = s4.data.session_id;
+        const uw1 = hA.engine.interceptToolCall({ session_id: sid4, step: 1, tool_name: 'pay_invoice', args: { id: 7 }, mutating: true });
+        const uw2 = hA.engine.interceptToolCall({ session_id: sid4, step: 2, tool_name: 'pay_invoice', args: { id: 7 }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid4, event_id: uw1.data.event_id, unknown_commit: true });
+        hA.engine.recordToolOutcome({ session_id: sid4, event_id: uw2.data.event_id, ok: false, result_preview: 'err' });
+        const uw3 = hA.engine.interceptToolCall({ session_id: sid4, step: 3, tool_name: 'pay_invoice', args: { id: 7 }, mutating: true });
+        assert.equal(uw3.data.decision, 'HOLD');
+        assert.equal(uw3.data.reason, 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION');
+
+        // Concurrent UNKNOWN_COMMIT transition before admission txn
+        const s4b = await hA.engine.startSession({ goal: 'UC admission race', model: 'gemini-4-argon', max_duplicate_writes: 2 });
+        const sid4b = s4b.data.session_id;
+        const inflight = hA.engine.interceptToolCall({ session_id: sid4b, step: 1, tool_name: 'pay_invoice', args: { id: 9 }, mutating: true });
+        const origTxn = hA.db.transaction.bind(hA.db);
+        let didUc = false;
+        hA.db.transaction = (fn) => {
+          if (!didUc) {
+            didUc = true;
+            hB.engine.recordToolOutcome({ session_id: sid4b, event_id: inflight.data.event_id, unknown_commit: true });
+          }
+          return origTxn(fn);
+        };
+        const raced = hA.engine.interceptToolCall({ session_id: sid4b, step: 2, tool_name: 'pay_invoice', args: { id: 9 }, mutating: true });
+        hA.db.transaction = origTxn;
+        assert.equal(raced.data.decision, 'HOLD');
+        assert.equal(raced.data.reason, 'UNKNOWN_COMMIT_REQUIRES_RECONCILIATION');
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R3-5..R3-9: verifyStop precondition revalidation, atomic Gate 1 pending check, discarded stale overrides, drift baseline check & identical drift no rev bump', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        // R3-5a: Gate 1 abort revalidates condition inside txn; clearing diffs+verify prevents ABORTED
+        const s5 = await hA.engine.startSession({ goal: 'Gate 1 abort race', model: 'gemini-4-argon' });
+        const sid5 = s5.data.session_id;
+        const w5 = hA.engine.interceptToolCall({ session_id: sid5, step: 1, tool_name: 'write_file', args: { relPath: 'a.js', content: '1' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid5, event_id: w5.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+        assert.equal(hA.engine.verifyStop({ session_id: sid5, assistant_text: 'Done 1.' }).data.action, 'FORCE_VERIFY');
+        assert.equal(hA.engine.verifyStop({ session_id: sid5, assistant_text: 'Done 2.' }).data.action, 'FORCE_VERIFY');
+        const v5 = hA.engine.interceptToolCall({ session_id: sid5, step: 2, tool_name: 'run_tests', args: { cmd: 't' }, mutating: false });
+        const origTxn5 = hA.db.transaction.bind(hA.db);
+        let cleared5 = false;
+        hA.db.transaction = (fn) => {
+          if (!cleared5) {
+            cleared5 = true;
+            hB.engine.recordToolOutcome({ session_id: sid5, event_id: v5.data.event_id, ok: true, verification_passed: true });
+          }
+          return origTxn5(fn);
+        };
+        const stop5 = hA.engine.verifyStop({ session_id: sid5, assistant_text: 'Done 3.' });
+        hA.db.transaction = origTxn5;
+        assert.equal(stop5.data.action, 'ALLOW_STOP');
+        assert.equal(hB.db.queryOne('SELECT status FROM grounded_sessions WHERE session_id = ?', [sid5]).status, 'COMPLETED');
+
+        // R3-5b: Gate 1.9 abort revalidates pendingUnresolvedOutputDefect inside txn
+        const s5b = await hA.engine.startSession({ goal: 'Gate 1.9 abort race', model: 'gemini-4-argon' });
+        const sid5b = s5b.data.session_id;
+        const contract = { requiredFields: ['ok'] };
+        const tBad = hA.engine.interceptToolCall({ session_id: sid5b, step: 1, tool_name: 'calc', args: { q: 1 }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid5b, event_id: tBad.data.event_id, ok: true, tool_output: {}, output_contract: contract });
+        assert.equal(hA.engine.verifyStop({ session_id: sid5b, assistant_text: 'Done 1.', max_defect_retries: 1 }).data.action, 'RETRY_TOOL_OUTPUT_CONTRACT');
+        const tGood = hA.engine.interceptToolCall({ session_id: sid5b, step: 2, tool_name: 'calc', args: { q: 2 }, mutating: false });
+        const origTxn5b = hA.db.transaction.bind(hA.db);
+        let cleared5b = false;
+        hA.db.transaction = (fn) => {
+          if (!cleared5b) {
+            cleared5b = true;
+            hB.engine.recordToolOutcome({ session_id: sid5b, event_id: tGood.data.event_id, ok: true, tool_output: { ok: 1 }, output_contract: contract });
+          }
+          return origTxn5b(fn);
+        };
+        const stop5b = hA.engine.verifyStop({ session_id: sid5b, assistant_text: 'Done 2.', max_defect_retries: 1 });
+        hA.db.transaction = origTxn5b;
+        assert.equal(stop5b.data.action, 'ALLOW_STOP');
+        assert.equal(hB.db.queryOne('SELECT status FROM grounded_sessions WHERE session_id = ?', [sid5b]).status, 'COMPLETED');
+
+        // R3-6: pending write inserted immediately before Gate 1 txn returns WAIT_PENDING_MUTATION without consuming diffVerifyNudges
+        const s6 = await hA.engine.startSession({ goal: 'Atomic Gate 1 pending check', model: 'gemini-4-argon' });
+        const sid6 = s6.data.session_id;
+        const w6 = hA.engine.interceptToolCall({ session_id: sid6, step: 1, tool_name: 'write_file', args: { relPath: 'a.js', content: '1' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid6, event_id: w6.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+        const origTxn6 = hA.db.transaction.bind(hA.db);
+        let injectedPending = false;
+        hA.db.transaction = (fn) => {
+          if (!injectedPending) {
+            injectedPending = true;
+            hB.engine.interceptToolCall({ session_id: sid6, step: 2, tool_name: 'write_file', args: { relPath: 'b.js', content: '2' }, mutating: true });
+          }
+          return origTxn6(fn);
+        };
+        const stop6 = hA.engine.verifyStop({ session_id: sid6, assistant_text: 'Done.' });
+        hA.db.transaction = origTxn6;
+        assert.equal(stop6.data.action, 'WAIT_PENDING_MUTATION');
+        const d6 = JSON.parse(hB.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sid6]).drift_state_json);
+        assert.equal(d6.diffVerifyNudges ?? 0, 0);
+
+        // R3-7: verifyStop retry discards stale caller pending_diffs_count:0 override
+        const s7 = await hA.engine.startSession({ goal: 'Discard stale override', model: 'gemini-4-argon' });
+        const sid7 = s7.data.session_id;
+        const w7 = hA.engine.interceptToolCall({ session_id: sid7, step: 1, tool_name: 'write_file', args: { relPath: 'c.js', content: '1' }, mutating: true });
+        const origTxn7 = hA.db.transaction.bind(hA.db);
+        let committed7 = false;
+        hA.db.transaction = (fn) => {
+          if (!committed7) {
+            committed7 = true;
+            hB.engine.recordToolOutcome({ session_id: sid7, event_id: w7.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+          }
+          return origTxn7(fn);
+        };
+        const stop7 = hA.engine.verifyStop({ session_id: sid7, assistant_text: 'Done.', pending_diffs_count: 0 });
+        hA.db.transaction = origTxn7;
+        assert.equal(stop7.data.allowStop, false);
+        assert.equal(stop7.data.action, 'FORCE_VERIFY');
+        assert.equal(hB.db.queryOne('SELECT status FROM grounded_sessions WHERE session_id = ?', [sid7]).status, 'ACTIVE');
+
+        // R3-8: drift merge detects concurrent reground baseline change and recomputes without persisting obsolete v1 drift
+        const s8 = await hA.engine.startSession({ goal: 'Drift baseline check', model: 'gemini-4-argon', file_digests: { 'a.js': 'v1' } });
+        const sid8 = s8.data.session_id;
+        const rg8 = hA.engine.interceptToolCall({ session_id: sid8, step: 1, tool_name: 'read_item', args: { p: 'a.js' }, mutating: false });
+        const origTxn8 = hA.db.transaction.bind(hA.db);
+        let regrounded8 = false;
+        hA.db.transaction = (fn) => {
+          if (!regrounded8) {
+            regrounded8 = true;
+            hB.engine.recordToolOutcome({ session_id: sid8, event_id: rg8.data.event_id, ok: true, reground_file_digests: { 'a.js': 'v2' } });
+          }
+          return origTxn8(fn);
+        };
+        const stop8 = hA.engine.verifyStop({ session_id: sid8, assistant_text: 'Done.', current_file_digests: { 'a.js': 'v2' } });
+        hA.db.transaction = origTxn8;
+        assert.equal(stop8.data.action, 'ALLOW_STOP');
+        const d8 = JSON.parse(hB.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sid8]).drift_state_json);
+        assert.equal(d8.unresolvedSourceDrift, undefined);
+
+        // R3-9: repeated identical drift detection does NOT advance mutation_rev
+        const s9 = await hA.engine.startSession({ goal: 'Identical drift no rev bump', model: 'gemini-4-argon', file_digests: { 'a.js': 'v1' } });
+        const sid9 = s9.data.session_id;
+        assert.equal(hA.engine.verifyStop({ session_id: sid9, assistant_text: 'Done.', current_file_digests: { 'a.js': 'v2' } }).data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        const revAfterFirst = Number(hA.db.queryOne('SELECT mutation_rev FROM grounded_sessions WHERE session_id = ?', [sid9]).mutation_rev);
+        const rg9 = hA.engine.interceptToolCall({ session_id: sid9, step: 1, tool_name: 'read_item', args: { p: 'a.js' }, mutating: false });
+        assert.equal(hA.engine.verifyStop({ session_id: sid9, assistant_text: 'Done.', current_file_digests: { 'a.js': 'v2' } }).data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        const revAfterSecond = Number(hA.db.queryOne('SELECT mutation_rev FROM grounded_sessions WHERE session_id = ?', [sid9]).mutation_rev);
+        assert.equal(revAfterSecond, revAfterFirst);
+        const rgOut9 = hA.engine.recordToolOutcome({ session_id: sid9, event_id: rg9.data.event_id, ok: true, reground_file_digests: { 'a.js': 'v2' } });
+        assert.equal(rgOut9.data.stale_verification_ignored, undefined);
+        assert.equal(JSON.parse(hA.db.queryOne('SELECT file_digests_json FROM grounded_sessions WHERE session_id = ?', [sid9]).file_digests_json)['a.js'], 'v2');
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R3-10..R3-16: legacy/sequenced hydration, memo outcome_seq watermark, spin scoping, stall predicate, evolved-rule memo hold, baseline verif invalidation & terminal refusal admission', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      const hFresh = createGroundedHarness({ dbPath });
+      try {
+        // R3-10: mixed legacy (outcome_seq=0) and sequenced read hydration preserves legacy mutation boundary
+        const s10 = await hA.engine.startSession({ goal: 'Mixed legacy hydration', model: 'gemini-4-argon' });
+        const sid10 = s10.data.session_id;
+        const legacyRead = hA.engine.interceptToolCall({ session_id: sid10, step: 1, tool_name: 'read_item', args: { p: 'f' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid10, event_id: legacyRead.data.event_id, ok: true, result_preview: 'stale_pre_mut' });
+        const legacyMut = hA.engine.interceptToolCall({ session_id: sid10, step: 2, tool_name: 'write_file', args: { relPath: 'f', content: '2' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid10, event_id: legacyMut.data.event_id, ok: true, pending_diffs_delta: 0 });
+        // Simulate migrated legacy rows with outcome_seq=0 and mutation_rev=0
+        hA.db.run('UPDATE grounded_events SET outcome_seq = 0, intercept_mutation_rev = 0 WHERE session_id = ?', [sid10]);
+        hA.db.run('UPDATE grounded_sessions SET outcome_seq = 0, mutation_rev = 0 WHERE session_id = ?', [sid10]);
+        // Complete an unrelated sequenced read
+        const otherRead = hFresh.engine.interceptToolCall({ session_id: sid10, step: 3, tool_name: 'read_item', args: { p: 'other' }, mutating: false });
+        hFresh.engine.recordToolOutcome({ session_id: sid10, event_id: otherRead.data.event_id, ok: true, result_preview: 'unrelated' });
+        const hRehydrated = createGroundedHarness({ dbPath });
+        const reRead10 = hRehydrated.engine.interceptToolCall({ session_id: sid10, step: 4, tool_name: 'read_item', args: { p: 'f' }, mutating: false });
+        hRehydrated.db.close();
+        assert.equal(reRead10.data.decision, 'ALLOW');
+
+        // R3-11: memo admission revalidates outcome_seq and retries with newer preview
+        const s11 = await hA.engine.startSession({ goal: 'Memo outcome_seq', model: 'gemini-4-argon' });
+        const sid11 = s11.data.session_id;
+        const rOld = hA.engine.interceptToolCall({ session_id: sid11, step: 1, tool_name: 'read_item', args: { p: 'k' }, mutating: false });
+        const rNew = hA.engine.interceptToolCall({ session_id: sid11, step: 2, tool_name: 'read_item', args: { p: 'k' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid11, event_id: rOld.data.event_id, ok: true, result_preview: 'old' });
+        const origTxn11 = hA.db.transaction.bind(hA.db);
+        let updated11 = false;
+        hA.db.transaction = (fn) => {
+          if (!updated11) {
+            updated11 = true;
+            hB.engine.recordToolOutcome({ session_id: sid11, event_id: rNew.data.event_id, ok: true, result_preview: 'new' });
+          }
+          return origTxn11(fn);
+        };
+        const memo11 = hA.engine.interceptToolCall({ session_id: sid11, step: 3, tool_name: 'read_item', args: { p: 'k' }, mutating: false });
+        hA.db.transaction = origTxn11;
+        assert.equal(memo11.data.decision, 'MEMOIZED');
+        assert.equal(memo11.data.cachedPreview, 'new');
+
+        // R3-12: explicit block_spin_loop:true scoped to current mutation_rev after re-grounding
+        const s12 = await hA.engine.startSession({ goal: 'Spin scope', model: 'gemini-4-argon', file_digests: { 'a.js': 'd1' } });
+        const sid12 = s12.data.session_id;
+        const sr1 = hA.engine.interceptToolCall({ session_id: sid12, step: 1, tool_name: 'read_item', args: { p: 'a.js' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid12, event_id: sr1.data.event_id, ok: true, result_preview: 'old_v1' });
+        const srg = hA.engine.interceptToolCall({ session_id: sid12, step: 2, tool_name: 'read_item', args: { p: 'meta' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid12, event_id: srg.data.event_id, ok: true, reground_file_digests: { 'a.js': 'd2' } });
+        const spinAfterRg = hA.engine.interceptToolCall({ session_id: sid12, step: 3, tool_name: 'read_item', args: { p: 'a.js' }, mutating: false, block_spin_loop: true });
+        assert.equal(spinAfterRg.data.decision, 'ALLOW');
+
+        // R3-13: timed-out verifier carrying verification_passed:true does NOT become negative stall evidence; failed verifier does NOT clear passing verification
+        const s13 = await hA.engine.startSession({ goal: 'Uniform stall predicate', model: 'gemini-4-argon', max_stalled_mutations: 1 });
+        const sid13 = s13.data.session_id;
+        const mw13 = hA.engine.interceptToolCall({ session_id: sid13, step: 1, tool_name: 'write_file', args: { relPath: 'x.js', content: '1' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid13, event_id: mw13.data.event_id, ok: true, pending_diffs_delta: 1 });
+        const vt13 = hA.engine.interceptToolCall({ session_id: sid13, step: 2, tool_name: 'run_tests', args: { cmd: 't1' }, mutating: false });
+        const timeoutOut13 = hA.engine.recordToolOutcome({ session_id: sid13, event_id: vt13.data.event_id, timed_out: true, verification_passed: true });
+        assert.equal(timeoutOut13.data.mutation_stall.stalledStreak, 0);
+        const mw13b = hA.engine.interceptToolCall({ session_id: sid13, step: 3, tool_name: 'write_file', args: { relPath: 'x.js', content: '2' }, mutating: true });
+        assert.equal(mw13b.data.decision, 'ALLOW');
+        // Now pass verification, then submit a failed verifier carrying pending_diffs_delta:1
+        const vp13 = hA.engine.interceptToolCall({ session_id: sid13, step: 4, tool_name: 'run_tests', args: { cmd: 't2' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid13, event_id: vp13.data.event_id, ok: true, verification_passed: true });
+        const vf13 = hA.engine.interceptToolCall({ session_id: sid13, step: 5, tool_name: 'run_tests', args: { cmd: 't3' }, mutating: false });
+        const vfOut13 = hA.engine.recordToolOutcome({ session_id: sid13, event_id: vf13.data.event_id, ok: false, pending_diffs_delta: 1 });
+        assert.equal(vfOut13.data.latest_verification_passed, 1);
+
+        // R3-14: concurrent evolved-rule threshold honored on memo admission
+        const evolvedEngine = createGroundedSessionEngine({
+          db: hA.db,
+          evolvedRules: [
+            {
+              id: 'RULE_ECHO_HOLD',
+              action: 'HOLD_PSEUDO_COMPLETION_LOOP',
+              toolPattern: '^run_shell$',
+              commandRegex: '^echo complete',
+              minConsecutiveMatches: 2,
+              correctivePrompt: 'Do not loop echo complete.'
+            }
+          ]
+        });
+        const evolvedEngineB = createGroundedSessionEngine({
+          db: hB.db,
+          evolvedRules: [
+            {
+              id: 'RULE_ECHO_HOLD',
+              action: 'HOLD_PSEUDO_COMPLETION_LOOP',
+              toolPattern: '^run_shell$',
+              commandRegex: '^echo complete',
+              minConsecutiveMatches: 2,
+              correctivePrompt: 'Do not loop echo complete.'
+            }
+          ]
+        });
+        const s14 = await evolvedEngine.startSession({ goal: 'Evolved rule memo hold', model: 'gemini-4-argon' });
+        const sid14 = s14.data.session_id;
+        const ec1 = evolvedEngine.interceptToolCall({ session_id: sid14, step: 1, tool_name: 'run_shell', args: { command: 'echo complete 1' }, mutating: false });
+        evolvedEngine.recordToolOutcome({ session_id: sid14, event_id: ec1.data.event_id, ok: true, result_preview: 'complete 1' });
+        // Reset streak via unrelated tool
+        const rst = evolvedEngine.interceptToolCall({ session_id: sid14, step: 2, tool_name: 'read_item', args: { p: 'z' }, mutating: false });
+        evolvedEngine.recordToolOutcome({ session_id: sid14, event_id: rst.data.event_id, ok: true, result_preview: 'z' });
+        const origTxn14 = hA.db.transaction.bind(hA.db);
+        let interleaved14 = false;
+        hA.db.transaction = (fn) => {
+          if (!interleaved14) {
+            interleaved14 = true;
+            evolvedEngineB.interceptToolCall({ session_id: sid14, step: 3, tool_name: 'run_shell', args: { command: 'echo complete 2' }, mutating: false });
+          }
+          return origTxn14(fn);
+        };
+        const memoHeld14 = evolvedEngine.interceptToolCall({ session_id: sid14, step: 4, tool_name: 'run_shell', args: { command: 'echo complete 1' }, mutating: false });
+        hA.db.transaction = origTxn14;
+        assert.equal(memoHeld14.data.decision, 'HOLD');
+        assert.equal(memoHeld14.data.reason, 'PSEUDO_COMPLETION_ECHO_LOOP');
+
+        // R3-15: accepted baseline change without prior drift notification invalidates verification credit
+        const s15 = await hA.engine.startSession({ goal: 'Baseline change invalidates verif', model: 'gemini-4-argon', file_digests: { 'a.js': 'd1' } });
+        const sid15 = s15.data.session_id;
+        const w15 = hA.engine.interceptToolCall({ session_id: sid15, step: 1, tool_name: 'write_file', args: { relPath: 'x.js', content: '1' }, mutating: true });
+        hA.engine.recordToolOutcome({ session_id: sid15, event_id: w15.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+        const v15 = hA.engine.interceptToolCall({ session_id: sid15, step: 2, tool_name: 'run_tests', args: { cmd: 't' }, mutating: false });
+        hA.engine.recordToolOutcome({ session_id: sid15, event_id: v15.data.event_id, ok: true, verification_passed: true, clear_pending_diffs: false });
+        const rg15 = hA.engine.interceptToolCall({ session_id: sid15, step: 3, tool_name: 'read_item', args: { p: 'a.js' }, mutating: false });
+        const rgOut15 = hA.engine.recordToolOutcome({ session_id: sid15, event_id: rg15.data.event_id, ok: true, reground_file_digests: { 'a.js': 'd2' } });
+        assert.equal(rgOut15.data.latest_verification_passed, 0);
+        assert.equal(hA.engine.verifyStop({ session_id: sid15, assistant_text: 'Done.' }).data.action, 'FORCE_VERIFY');
+
+        // R3-16: concurrent terminal contract refusal is rechecked inside admission txn
+        const s16 = await hA.engine.startSession({ goal: 'Terminal refusal race', model: 'gemini-4-argon' });
+        const sid16 = s16.data.session_id;
+        const tc1 = hA.engine.interceptToolCall({ session_id: sid16, step: 1, tool_name: 'calc', args: { q: 1 }, mutating: false });
+        const origTxn16 = hA.db.transaction.bind(hA.db);
+        let refused16 = false;
+        hA.db.transaction = (fn) => {
+          if (!refused16) {
+            refused16 = true;
+            hB.engine.recordToolOutcome({
+              session_id: sid16,
+              event_id: tc1.data.event_id,
+              ok: true,
+              tool_output: {},
+              output_contract: { requiredFields: ['ans'] },
+              max_output_contract_retries: 0
+            });
+          }
+          return origTxn16(fn);
+        };
+        const tc2 = hA.engine.interceptToolCall({ session_id: sid16, step: 2, tool_name: 'calc', args: { q: 2 }, mutating: false });
+        hA.db.transaction = origTxn16;
+        assert.equal(tc2.data.decision, 'BLOCK');
+        assert.equal(tc2.data.reason, 'TOOL_CONTRACT_RETRY_CAP_EXCEEDED');
+      } finally {
+        hA.db.close();
+        hB.db.close();
+        hFresh.db.close();
+      }
+    });
+  });
+
+  it('R3-17..R3-19: deferred abstention projection sync, approval abstention precision, nested cmdsub heredoc, mixed-quoted delimiters & here-string', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        // R3-17: abstaining on calc::Y keeps calc::X terminal in pendingOutputDefectsByTool and blocks subsequent calc calls
+        const s17 = await h.engine.startSession({ goal: 'Projection sync', model: 'gemini-4-argon' });
+        const sid17 = s17.data.session_id;
+        const cX = { requiredFields: ['x'] };
+        const cY = { requiredFields: ['y'] };
+        // Intercept both calc calls and a calc2 call before finalizing so all three concurrent defects persist.
+        const tX = h.engine.interceptToolCall({ session_id: sid17, step: 1, tool_name: 'calc', args: { q: 'x' }, mutating: false });
+        const tY = h.engine.interceptToolCall({ session_id: sid17, step: 2, tool_name: 'calc', args: { q: 'y' }, mutating: false });
+        const tZ = h.engine.interceptToolCall({ session_id: sid17, step: 3, tool_name: 'calc2', args: { q: 'z' }, mutating: false });
+        h.engine.recordToolOutcome({ session_id: sid17, event_id: tX.data.event_id, ok: true, tool_output: {}, output_contract: cX, max_output_contract_retries: 0 });
+        h.engine.recordToolOutcome({ session_id: sid17, event_id: tY.data.event_id, ok: true, out_of_scope: true, output_contract: cY });
+        h.engine.recordToolOutcome({ session_id: sid17, event_id: tZ.data.event_id, ok: true, tool_output: {}, output_contract: { requiredFields: ['z'] }, max_output_contract_retries: 0 });
+        const stop17 = h.engine.verifyStop({ session_id: sid17, assistant_text: 'I cannot verify this.' });
+        assert.equal(stop17.data.action, 'ALLOW_STOP');
+        const drift17 = JSON.parse(h.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sid17]).drift_state_json);
+        assert.ok(drift17.pendingOutputDefectsByTool?.calc?.capExceeded === true);
+        assert.equal(drift17.pendingOutputDefectsByTool?.calc?.status, 'OUTPUT_CONTRACT_DEFECT');
+        assert.ok(drift17.pendingOutputDefectsByTool?.calc2?.capExceeded === true);
+        assert.equal(drift17.pendingUnresolvedOutputDefect?.toolName, 'calc');
+        assert.equal(drift17.outputContractRetryStreaksByTool?.calc, 1);
+        const afterCalc = h.engine.interceptToolCall({ session_id: sid17, step: 4, tool_name: 'calc', args: { q: 'after' }, mutating: false });
+        assert.equal(afterCalc.data.decision, 'BLOCK');
+        assert.equal(afterCalc.data.reason, 'TOOL_CONTRACT_RETRY_CAP_EXCEEDED');
+
+        // R3-18: approval-policy prose does NOT skip SQL verification; standalone "Approval required." DOES abstain
+        const s18a = await h.engine.startSession({
+          goal: 'SQL verify prose',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const prose of [
+          'The updated policy requires manager approval.',
+          'The new policy requires manager approval for refunds, which I configured.',
+          'I fixed the permission denied error in the cron job.',
+          'The endpoint requires permission checks on admin routes.'
+        ]) {
+          const r = h.engine.verifyStop({ session_id: s18a.data.session_id, assistant_text: prose, state_db: stateDb, max_defect_retries: 5 });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${prose}`);
+        }
+        const s18b = await h.engine.startSession({
+          goal: 'Standalone approval',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        assert.equal(
+          h.engine.verifyStop({ session_id: s18b.data.session_id, assistant_text: 'Approval required.', state_db: stateDb }).data.action,
+          'ALLOW_STOP'
+        );
+
+        // R3-19: heredoc inside $(( $(cat <<EOF ...) )), mixed-quoted delimiter <<'E'OF, and <<< here-string
+        assert.notEqual(
+          normalizeCodeSnippetForHash('echo $(( $(cat <<EOF\n#A\nEOF\n) + 1 ))', 'command'),
+          normalizeCodeSnippetForHash('echo $(( $(cat <<EOF\n#B\nEOF\n) + 1 ))', 'command')
+        );
+        assert.notEqual(
+          normalizeCodeSnippetForHash("cat <<'E'OF\nE\n#A\nEOF", 'command'),
+          normalizeCodeSnippetForHash("cat <<'E'OF\nE\n#B\nEOF", 'command')
+        );
+        assert.equal(
+          normalizeCodeSnippetForHash('cat <<< "hi"\n# c1\necho ok', 'command'),
+          normalizeCodeSnippetForHash('cat <<< "hi"\n# c2\necho ok', 'command')
         );
       } finally {
         stateDb.close();

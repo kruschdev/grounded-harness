@@ -441,7 +441,7 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
         hasRepeat: !isLookaround && (q.isRepeat || groupHasInnerRepeat),
         hasAlternation: inner.hasAlternation || inner.branches.length > 1,
         innerBranch:
-          !isLookaround && inner.branches.length === 1 && !inner.hasAlternation && q.max === 1
+          !isLookaround && inner.branches.length === 1 && !inner.hasAlternation && q.min === 1 && q.max === 1
             ? inner.branches[0]
             : null,
         dangerous: groupDangerous
@@ -582,7 +582,7 @@ function isBroadUnboundedWildcard(item) {
 function flattenSingleBranchGroups(branch, out = []) {
   for (const it of branch || []) {
     if (!it) continue;
-    if (it.kind === 'group' && Array.isArray(it.innerBranch)) {
+    if (it.kind === 'group' && Array.isArray(it.innerBranch) && it.min === 1 && it.max === 1) {
       flattenSingleBranchGroups(it.innerBranch, out);
     } else {
       out.push(it);
@@ -631,13 +631,23 @@ function hasOverlappingUnboundedWildcards(branches) {
     if (!Array.isArray(br)) continue;
     const flat = flattenSingleBranchGroups(br);
     let broadWildcardCount = 0;
+    let activeBroadAtoms = [];
     /** @type {Map<number, number>} */
     let activeMasks = new Map();
     for (const it of flat) {
       if (!it || !it.consumes) continue;
       if (isBroadUnboundedWildcard(it)) {
         broadWildcardCount += 1;
+        activeBroadAtoms.push(it);
         if (broadWildcardCount >= 3) return true;
+      } else if (
+        it.min >= 1
+        && (it.isWsDelimiter || it.isPunctDelimiter)
+        && activeBroadAtoms.length > 0
+        && activeBroadAtoms.every((atom) => isRepeatAtomDisjointFromDelimiter(atom, it))
+      ) {
+        broadWildcardCount = 0;
+        activeBroadAtoms = [];
       }
       if (isRepeatableWildcardAtom(it)) {
         const mask = getWildcardClassMask(it);
@@ -728,7 +738,7 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     commandRegex:
       '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?!(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)|python3?\\s+-m\\s+(?:pytest|unittest)|node\\s+--test|npm\\s+(?:run\\s+)?test)\\b[^\\n;|&]*\\s(?:--version|--help|--collect-only|--co|-V|-h)(?:\\s|[;|&]|$))(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test(?=\\s|$)|npm\\s+(?:run\\s+)?test(?=\\s|$)|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
-      '(?:(?:writeFile|appendFile|unlink|rm|rename|copyFile)(?:Sync)?\\s*\\(|shutil\\.|\\.unlink\\s*\\(|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*(?:\\s-i\\b|--in-place\\b)|\\bperl\\s+-[pi]|[;&|\\n]\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\n;&|<>]+[\'"]|[\\w./-]+)(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*(?:\\s*(?:$|[&;|\\n#])))',
+      '(?:\\b(?:writeFile|appendFile|unlink|rm|rename|copyFile)(?:Sync)?\\s*\\(|shutil\\.|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*(?:\\s-i\\b|--in-place\\b)|\\bperl\\s+-[pi]|[;&|\\n]\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\n;&|<>]+[\'"](?=$|[\\s&;|\\n#])|[\\w./-]+(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*\\s*(?:$|[&;|\\n#])))',
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
       'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
@@ -1343,17 +1353,18 @@ export function verifyCandidateRulesOnTraces(
     }
 
     const toolPattern = String(raw.toolPattern || '^(?:bash|sh|shell|run_command|exec)$').trim();
+    const cmdFlags = typeof raw.commandFlags === 'string' ? raw.commandFlags : 'i';
     const commandRegex = String(raw.commandRegex || '').trim();
     const excludePattern = String(raw.excludeRegex || '').trim();
     const minConsecutive = clampBoundedPositiveInt(raw.minConsecutiveMatches ?? 1, 1);
-    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${excludePattern}::${minConsecutive}`;
+    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${cmdFlags}::${excludePattern}::${minConsecutive}`;
     if (seenSignatures.has(dedupKey)) {
       continue;
     }
     seenSignatures.add(dedupKey);
 
     const toolComp = compileSafeRuleRegex(toolPattern, 'i');
-    const cmdComp = compileSafeRuleRegex(commandRegex, 'i');
+    const cmdComp = compileSafeRuleRegex(commandRegex, cmdFlags);
     if (!toolComp.ok || !cmdComp.ok) {
       rejectedRules.push({
         id,
@@ -1517,6 +1528,7 @@ export function verifyCandidateRulesOnTraces(
       id,
       action,
       toolPattern,
+      ...(typeof raw.commandFlags === 'string' ? { commandFlags: cmdFlags } : {}),
       commandRegex,
       ...(excludePattern ? { excludeRegex: excludePattern } : {}),
       minConsecutiveMatches: minConsecutive,
@@ -1595,7 +1607,8 @@ export function pruneUnusedEvolvedRules(
       String(rule.toolPattern || '^(?:bash|sh|shell|run_command|exec)$'),
       'i'
     );
-    const cmdComp = compileSafeRuleRegex(String(rule.commandRegex || ''), 'i');
+    const cmdFlags = typeof rule.commandFlags === 'string' ? rule.commandFlags : 'i';
+    const cmdComp = compileSafeRuleRegex(String(rule.commandRegex || ''), cmdFlags);
     const excludeComp = rule.excludeRegex ? compileSafeRuleRegex(String(rule.excludeRegex), 'i') : { ok: true, regex: null };
     if (!toolComp.ok || !cmdComp.ok || !excludeComp.ok) {
       prunedRules.push({
@@ -1770,22 +1783,56 @@ function canonicalizeTargetPath(rawPath) {
   const trimmed = String(rawPath ?? '').trim();
   if (!trimmed) return '';
   let current = path.resolve(trimmed);
-  const missingSegments = [];
-  while (true) {
+  let hops = 0;
+  const MAX_HOPS = 40;
+
+  while (hops < MAX_HOPS) {
     try {
-      const real = fs.realpathSync(current);
-      return missingSegments.length > 0
-        ? path.join(real, ...missingSegments.reverse())
-        : real;
+      return fs.realpathSync(current);
     } catch {
-      const parent = path.dirname(current);
-      if (parent === current) {
-        return path.resolve(trimmed);
+      let probe = current;
+      const missingSegments = [];
+      let redirected = false;
+
+      while (true) {
+        try {
+          const stat = fs.lstatSync(probe);
+          if (stat.isSymbolicLink()) {
+            const linkTarget = fs.readlinkSync(probe);
+            if (linkTarget) {
+              let baseDir = path.dirname(probe);
+              try {
+                baseDir = fs.realpathSync(baseDir);
+              } catch {
+                // keep lexical dirname if parent cannot be realpathed
+              }
+              const resolvedTarget = path.resolve(baseDir, linkTarget);
+              current = missingSegments.length > 0
+                ? path.join(resolvedTarget, ...missingSegments.reverse())
+                : resolvedTarget;
+              hops += 1;
+              redirected = true;
+              break;
+            }
+          }
+          const real = fs.realpathSync(probe);
+          return missingSegments.length > 0
+            ? path.join(real, ...missingSegments.reverse())
+            : real;
+        } catch {
+          const parent = path.dirname(probe);
+          if (parent === probe) {
+            return path.resolve(current);
+          }
+          missingSegments.push(path.basename(probe));
+          probe = parent;
+        }
       }
-      missingSegments.push(path.basename(current));
-      current = parent;
+
+      if (!redirected) break;
     }
   }
+  return path.resolve(current);
 }
 
 export async function evolveRulesFromTraces(options = {}) {

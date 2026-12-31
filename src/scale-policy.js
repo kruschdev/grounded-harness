@@ -1153,6 +1153,7 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     const now = Date.now();
 
     let updatedRow = null;
+    let effectiveTrialPassed = trialPassed;
     db.transaction(() => {
       const prev = db.queryOne(
         'SELECT * FROM harness_verified_configs WHERE config_id = ?',
@@ -1162,10 +1163,6 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
         throw new Error(
           `Config "${cleanId}" is already bound to (${prev.scale_tier}, ${prev.task_trait}); cannot rebind to (${cleanTier}, ${cleanTrait}).`
         );
-      }
-      if (prev && Number(prev.verified || 0) === 1 && !specMatchesGraph) {
-        updatedRow = prev;
-        return;
       }
       const canonicalNextComponents = canonicalizeJson(validation.selectedComponents);
       let prevComponentsMatch = false;
@@ -1181,6 +1178,15 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
         } catch {
           prevSpecMatch = false;
         }
+      }
+      if (
+        prev
+        && Number(prev.verified || 0) === 1
+        && (!graphClean || !specMatchesGraph || !prevComponentsMatch)
+      ) {
+        updatedRow = prev;
+        effectiveTrialPassed = false;
+        return;
       }
       const baselinePrev = prev && prevComponentsMatch && prevSpecMatch ? prev : null;
 
@@ -1240,7 +1246,7 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
 
     return {
       configId: cleanId,
-      trialPassed,
+      trialPassed: effectiveTrialPassed,
       graphClean,
       rejectedComponents: validation.rejectedComponents,
       trialsRun: Number(updatedRow?.trials_run || 1),

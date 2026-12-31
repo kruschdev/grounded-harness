@@ -555,6 +555,74 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
 
   const mcpToolKey = (serverName, toolName) => JSON.stringify([serverName, toolName]);
 
+  const resolveMcpTuple = (rawServerName, rawToolName) => {
+    const server = String(rawServerName ?? '').trim();
+    const tool = String(rawToolName ?? '').trim();
+    if (server && tool) {
+      return {
+        serverName: server,
+        toolName: tool,
+        qualifiedName: `${server}:${tool}`,
+        ambiguous: false,
+        matchesDeferredServer: deferredMcpSet.has(server)
+      };
+    }
+    if (!server && tool && tool.includes(':')) {
+      const knownServers = new Set(deferredMcpSet);
+      for (const loadedSrv of loadedMcpServers) knownServers.add(loadedSrv);
+      const matches = [];
+      for (const candidate of knownServers) {
+        const prefix = `${candidate}:`;
+        if (tool.startsWith(prefix) && tool.length > prefix.length) {
+          matches.push({
+            serverName: candidate,
+            toolName: tool.slice(prefix.length),
+            qualifiedName: tool,
+            matchesDeferredServer: deferredMcpSet.has(candidate)
+          });
+        }
+      }
+      if (matches.length === 1) {
+        return { ...matches[0], ambiguous: false };
+      }
+      if (matches.length > 1) {
+        return {
+          serverName: '',
+          toolName: '',
+          qualifiedName: tool,
+          ambiguous: true,
+          matchesDeferredServer: matches.some((m) => m.matchesDeferredServer)
+        };
+      }
+      const firstColon = tool.indexOf(':');
+      const lastColon = tool.lastIndexOf(':');
+      if (firstColon > 0 && firstColon === lastColon && firstColon < tool.length - 1) {
+        const inferredServer = tool.slice(0, firstColon);
+        return {
+          serverName: inferredServer,
+          toolName: tool.slice(firstColon + 1),
+          qualifiedName: tool,
+          ambiguous: false,
+          matchesDeferredServer: deferredMcpSet.has(inferredServer)
+        };
+      }
+      return {
+        serverName: '',
+        toolName: '',
+        qualifiedName: tool,
+        ambiguous: true,
+        matchesDeferredServer: false
+      };
+    }
+    return {
+      serverName: server,
+      toolName: tool,
+      qualifiedName: server && tool ? `${server}:${tool}` : tool || server,
+      ambiguous: false,
+      matchesDeferredServer: Boolean(server && deferredMcpSet.has(server))
+    };
+  };
+
   const recordLoadedSchemaEntry = (entry, allowMcp = true) => {
     if (!entry || typeof entry !== 'object') return;
     const entryType = String(entry.type ?? '').trim().toLowerCase();
@@ -570,17 +638,10 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     }
 
     if (allowMcp && (entryType === 'mcp_server_tool' || entryType === 'mcp_tool' || serverName)) {
-      if (serverName && rawName) {
-        loadedMcpTools.add(mcpToolKey(serverName, rawName));
-        loadedToolNames.add(`${serverName}:${rawName}`);
-      } else if (rawName && rawName.includes(':')) {
-        const sepIdx = rawName.indexOf(':');
-        const inferredServer = rawName.slice(0, sepIdx);
-        const inferredTool = rawName.slice(sepIdx + 1);
-        if (inferredServer && inferredTool) {
-          loadedMcpTools.add(mcpToolKey(inferredServer, inferredTool));
-          loadedToolNames.add(rawName);
-        }
+      const resolved = resolveMcpTuple(serverName, rawName);
+      if (!resolved.ambiguous && resolved.serverName && resolved.toolName) {
+        loadedMcpTools.add(mcpToolKey(resolved.serverName, resolved.toolName));
+        loadedToolNames.add(resolved.qualifiedName);
       }
       return;
     }
@@ -644,7 +705,14 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       }
       const loadedEntries = Array.isArray(step.result) ? step.result : [];
       for (const entry of loadedEntries) {
-        recordLoadedSchemaEntry(entry, true);
+        if (entry && typeof entry === 'object' && String(entry.type ?? '').trim().toLowerCase() === 'mcp_server') {
+          recordLoadedSchemaEntry(entry, true);
+        }
+      }
+      for (const entry of loadedEntries) {
+        if (!entry || typeof entry !== 'object' || String(entry.type ?? '').trim().toLowerCase() !== 'mcp_server') {
+          recordLoadedSchemaEntry(entry, true);
+        }
       }
     } else if (stepType === 'function_call' || stepType === 'function_result') {
       const fnName = String(step.name ?? '').trim();
@@ -665,21 +733,23 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
         });
       }
     } else if (stepType === 'mcp_server_tool_call' || stepType === 'mcp_server_tool_result') {
-      const serverName = String(step.server_name ?? '').trim();
-      const fnName = String(step.name ?? '').trim();
-      const qualifiedName = serverName && fnName ? `${serverName}:${fnName}` : fnName;
-      const toolKey = serverName && fnName ? mcpToolKey(serverName, fnName) : '';
+      const resolved = resolveMcpTuple(step.server_name, step.name);
+      const toolKey = !resolved.ambiguous && resolved.serverName && resolved.toolName
+        ? mcpToolKey(resolved.serverName, resolved.toolName)
+        : '';
       const requiresSearch = Boolean(
-        (serverName && deferredMcpSet.has(serverName)) ||
-        (qualifiedName && deferredSet.has(qualifiedName))
+        resolved.matchesDeferredServer ||
+        (resolved.qualifiedName && deferredSet.has(resolved.qualifiedName))
       );
       if (requiresSearch && (!toolKey || !loadedMcpTools.has(toolKey))) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,
           stepType,
-          toolName: qualifiedName || null,
-          detail: `Deferred MCP tool "${qualifiedName}" at step ${idx} (${stepType}) has no preceding tool_search_result loading its schema.`
+          toolName: resolved.qualifiedName || null,
+          detail: resolved.ambiguous
+            ? `Deferred MCP tool "${resolved.qualifiedName}" at step ${idx} (${stepType}) has an ambiguous server/tool split and cannot match a loaded schema.`
+            : `Deferred MCP tool "${resolved.qualifiedName}" at step ${idx} (${stepType}) has no preceding tool_search_result loading its schema.`
         });
       }
     }
