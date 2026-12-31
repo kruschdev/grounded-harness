@@ -1,6 +1,6 @@
 {
   "name": "krusch-grounded-harness",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "type": "module",
   "main": "src/index.js",
   "description": "Turn-0 Grounded, Scale-Aware, Low-Tool-Call Agent Harness (HTTP :3782 + 7-tool Stdio MCP) built on @krusch/toolkit",
@@ -41,6 +41,7 @@
     "server.json",
     "spec.md",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "keywords": [

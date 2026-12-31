@@ -1,4 +1,4 @@
-# Krusch Grounded Harness (`krusch-grounded-harness` v0.2.2)
+# Krusch Grounded Harness (`krusch-grounded-harness` v0.2.3)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](LICENSE)
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg?style=flat-square)](https://nodejs.org)
@@ -158,11 +158,11 @@ Read https://raw.githubusercontent.com/kruschdev/grounded-harness/main/INSTALL.m
 ```
 
 ```bash
-# Install dependencies and run full invariant + smoke test suites (44/44 passing)
+# Install dependencies and run full invariant + smoke test suites (179/179 passing)
 npm install
 npm test
 
-# Verify SQLite WAL engine, 7-tool 4-boolean MCP annotations, and v0.2.2 invariants
+# Verify SQLite WAL engine, 7-tool 4-boolean MCP annotations, and v0.2.3 invariants
 node bin/krusch-grounded-harness.js doctor
 
 # Inspect monotonic scale profile for any model
@@ -194,7 +194,7 @@ curl -s http://127.0.0.1:3782/health
 
 ## 🔌 Stdio MCP Server (`7` Tools, `INV-STACK-03` Annotated)
 
-Registered as `krusch-grounded-harness` (`v0.2.2`) in `~/.gemini/antigravity/mcp_config.json` (clean JSON-RPC stdio framing even if `--json` is passed). Gate 1.95 (`sql_state_invariants`) fails closed (`ABORT_SQL_STATE_VIOLATION`) when configured invariants remain violated or `state_db` is omitted, and `prism_questions` is exposed on `krusch_grounded_intercept`.
+Registered as `krusch-grounded-harness` (`v0.2.3`) in `~/.gemini/antigravity/mcp_config.json` (clean JSON-RPC stdio framing even if `--json` is passed). Gate 1.95 (`sql_state_invariants`) fails closed (`ABORT_SQL_STATE_VIOLATION`) when configured invariants remain violated or `state_db` is omitted, and `prism_questions` is exposed on `krusch_grounded_intercept`.
 
 | Tool Name | `readOnly` | `destructive` | `idempotent` | `openWorld` | Purpose |
 |---|---:|---:|---:|---:|---|

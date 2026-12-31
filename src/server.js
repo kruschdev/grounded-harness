@@ -182,7 +182,7 @@ export function buildServer({
 
   const server = createApiServer({
     serviceName,
-    version: '0.2.2',
+    version: '0.2.3',
     logger: activeLogger,
     healthCheck: async () => {
       const readiness = await readinessCheck();

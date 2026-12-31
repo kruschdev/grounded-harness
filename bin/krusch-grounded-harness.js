@@ -163,7 +163,7 @@ export async function runDeterministicHarnessBenchmark() {
 export const cli = (() => {
   const baseCli = defineCli({
   name: 'krusch-grounded-harness',
-  version: '0.2.2',
+  version: '0.2.3',
   description: 'Turn-0 Grounded, Scale-Aware, Low-Tool-Call Harness CLI & MCP Server',
   options: {
     json: { type: 'boolean', short: 'j', default: false }

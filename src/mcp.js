@@ -350,7 +350,7 @@ export async function startGroundedMcpServer({
 
   const mcp = await createMcpServer(
     'krusch-grounded-harness',
-    '0.2.2',
+    '0.2.3',
     GROUNDED_MCP_TOOLS,
     handler,
     { connect, strictTools: true }
