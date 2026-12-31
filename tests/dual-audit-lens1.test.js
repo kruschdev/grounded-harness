@@ -2969,3 +2969,336 @@ describe('Dual-Audit Lens 1 Round 5 P1 Regressions', () => {
     });
   });
 });
+
+describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
+  it('R6-1: buildSnapshotRetryParams handles current_file_digests: null coexisting with currentFileDigests without TypeError', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        const s = await hA.engine.startSession({
+          goal: 'Null snake_case coexisting with camelCase digest map',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1' }
+        });
+        const sid = s.data.session_id;
+        const rg = hA.engine.interceptToolCall({
+          session_id: sid,
+          step: 1,
+          tool_name: 'read_item',
+          args: { p: 'b' },
+          mutating: false
+        });
+        const origTxn = hA.db.transaction.bind(hA.db);
+        let injected = false;
+        hA.db.transaction = (fn) => {
+          if (!injected) {
+            injected = true;
+            hB.engine.recordToolOutcome({
+              session_id: sid,
+              event_id: rg.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '2', c: '3' }
+            });
+          }
+          return origTxn(fn);
+        };
+        const res = hA.engine.verifyStop({
+          session_id: sid,
+          assistant_text: 'Done.',
+          current_file_digests: null,
+          currentFileDigests: { a: 'a_drift', b: '1' }
+        });
+        hA.db.transaction = origTxn;
+        assert.equal(res.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        assert.deepEqual(res.data.driftedFiles.map((f) => [f.path, f.status]), [['a', 'MODIFIED_UPSTREAM']]);
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R6-2: implicit CREDIT_INLINE_VERIFY with baseline-changing reground preserves mutationStall.stalledStreak while explicit verification/passedCases proceed', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const inlineVerifyRule = {
+        id: 'CREDIT_NPM_TEST',
+        action: 'CREDIT_INLINE_VERIFY',
+        toolPattern: 'run_checks',
+        commandRegex: 'npm test',
+        minConsecutiveMatches: 1,
+        correctivePrompt: 'Verify'
+      };
+      const h = createGroundedHarness({ dbPath, evolvedRules: [inlineVerifyRule] });
+      try {
+        // (a) Implicit inline verify + baseline-changing reground must NOT reset stalledStreak
+        const s1 = await h.engine.startSession({
+          goal: 'Preserve stall streak on implicit reground',
+          model: 'gemini-4-argon',
+          max_stalled_mutations: 3,
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid1 = s1.data.session_id;
+        for (let i = 1; i <= 2; i += 1) {
+          const w = h.engine.interceptToolCall({
+            session_id: sid1,
+            step: i,
+            tool_name: 'write_file',
+            args: { relPath: `f${i}.js`, content: 'x' },
+            mutating: true
+          });
+          h.engine.recordToolOutcome({
+            session_id: sid1,
+            event_id: w.data.event_id,
+            ok: true,
+            pending_diffs_delta: 1,
+            verification_passed: false
+          });
+        }
+        const iv = h.engine.interceptToolCall({
+          session_id: sid1,
+          step: 3,
+          tool_name: 'run_checks',
+          args: { command: 'npm test' },
+          mutating: false
+        });
+        const ivOut = h.engine.recordToolOutcome({
+          session_id: sid1,
+          event_id: iv.data.event_id,
+          ok: true,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(ivOut.data.latest_verification_passed, 0);
+        assert.equal(ivOut.data.mutation_stall.stalledStreak, 2);
+
+        const w3 = h.engine.interceptToolCall({
+          session_id: sid1,
+          step: 4,
+          tool_name: 'write_file',
+          args: { relPath: 'f3.js', content: 'x' },
+          mutating: true
+        });
+        h.engine.recordToolOutcome({
+          session_id: sid1,
+          event_id: w3.data.event_id,
+          ok: true,
+          pending_diffs_delta: 1,
+          verification_passed: false
+        });
+        const held = h.engine.interceptToolCall({
+          session_id: sid1,
+          step: 5,
+          tool_name: 'write_file',
+          args: { relPath: 'f4.js', content: 'x' },
+          mutating: true
+        });
+        assert.equal(held.data.decision, 'HOLD');
+        assert.equal(held.data.reason, 'STALLED_MUTATION_LOOP');
+
+        // (b) Explicit verification_passed: true + reground DOES reset stalledStreak
+        const s2 = await h.engine.startSession({
+          goal: 'Explicit verification resets stall streak',
+          model: 'gemini-4-argon',
+          max_stalled_mutations: 3,
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid2 = s2.data.session_id;
+        for (let i = 1; i <= 2; i += 1) {
+          const w = h.engine.interceptToolCall({ session_id: sid2, step: i, tool_name: 'write_file', args: { relPath: `e${i}.js`, content: 'x' }, mutating: true });
+          h.engine.recordToolOutcome({ session_id: sid2, event_id: w.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+        }
+        const ev = h.engine.interceptToolCall({ session_id: sid2, step: 3, tool_name: 'run_checks', args: { command: 'npm test --all' }, mutating: false });
+        const evOut = h.engine.recordToolOutcome({
+          session_id: sid2,
+          event_id: ev.data.event_id,
+          ok: true,
+          verification_passed: true,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(evOut.data.latest_verification_passed, 1);
+        assert.equal(evOut.data.mutation_stall.stalledStreak, 0);
+
+        // (c) Explicit passed_cases progress + implicit inline verify + reground updates bestPassedCases/stalledStreak
+        const s3 = await h.engine.startSession({
+          goal: 'Explicit passed_cases updates stall streak',
+          model: 'gemini-4-argon',
+          max_stalled_mutations: 3,
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid3 = s3.data.session_id;
+        for (let i = 1; i <= 2; i += 1) {
+          const w = h.engine.interceptToolCall({ session_id: sid3, step: i, tool_name: 'write_file', args: { relPath: `p${i}.js`, content: 'x' }, mutating: true });
+          h.engine.recordToolOutcome({ session_id: sid3, event_id: w.data.event_id, ok: true, passed_cases: 1, total_cases: 5 });
+        }
+        const pv = h.engine.interceptToolCall({ session_id: sid3, step: 3, tool_name: 'run_checks', args: { command: 'npm test --suite' }, mutating: false });
+        const pvOut = h.engine.recordToolOutcome({
+          session_id: sid3,
+          event_id: pv.data.event_id,
+          ok: true,
+          passed_cases: 3,
+          total_cases: 5,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(pvOut.data.latest_verification_passed, 0);
+        assert.equal(pvOut.data.mutation_stall.bestPassedCases, 3);
+        assert.equal(pvOut.data.mutation_stall.stalledStreak, 0);
+
+        // (d) Drift-clearing reground (same digest, clearedAnyDrift: true) preserves stalledStreak on implicit inline verify
+        const s4 = await h.engine.startSession({
+          goal: 'Preserve stall streak when reground clears drift',
+          model: 'gemini-4-argon',
+          max_stalled_mutations: 3,
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid4 = s4.data.session_id;
+        h.engine.verifyStop({ session_id: sid4, assistant_text: 'Done.', current_file_digests: { 'a.js': 'v_drift' } });
+        for (let i = 1; i <= 2; i += 1) {
+          const w = h.engine.interceptToolCall({ session_id: sid4, step: i, tool_name: 'write_file', args: { relPath: `d${i}.js`, content: 'x' }, mutating: true });
+          h.engine.recordToolOutcome({ session_id: sid4, event_id: w.data.event_id, ok: true, pending_diffs_delta: 1, verification_passed: false });
+        }
+        const dv = h.engine.interceptToolCall({ session_id: sid4, step: 3, tool_name: 'run_checks', args: { command: 'npm test --drift' }, mutating: false });
+        const dvOut = h.engine.recordToolOutcome({
+          session_id: sid4,
+          event_id: dv.data.event_id,
+          ok: true,
+          reground_file_digests: { 'a.js': 'v1' }
+        });
+        assert.equal(dvOut.data.mutation_stall.stalledStreak, 2);
+      } finally {
+        h.db.close();
+      }
+    });
+  });
+
+  it('R6-3: second concurrent reground between retry txn and recursive snapshot load reconciles stale digest evidence', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        const s = await hA.engine.startSession({
+          goal: 'Double concurrent reground during verifyStop retry',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1', c: '1' }
+        });
+        const sid = s.data.session_id;
+        const rg1 = hA.engine.interceptToolCall({ session_id: sid, step: 1, tool_name: 'read_item', args: { p: 'b' }, mutating: false });
+        const rg2 = hA.engine.interceptToolCall({ session_id: sid, step: 2, tool_name: 'read_item', args: { p: 'cd' }, mutating: false });
+
+        const origTxn = hA.db.transaction.bind(hA.db);
+        const origQueryOne = hA.db.queryOne.bind(hA.db);
+        let injectedFirst = false;
+        let injectedSecond = false;
+        let inTxn = false;
+
+        // First reground runs before the retry txn checks freshFileDigestsJson (b: 1 -> 2)
+        hA.db.transaction = (fn) => {
+          if (!injectedFirst) {
+            injectedFirst = true;
+            hB.engine.recordToolOutcome({
+              session_id: sid,
+              event_id: rg1.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '2' }
+            });
+          }
+          inTxn = true;
+          try {
+            return origTxn(fn);
+          } finally {
+            inTxn = false;
+          }
+        };
+        // Second reground runs right after the txn exits, before recursive verifyStop loads sessionRow (c: 1 -> 2, d added, b reverted 2 -> 1)
+        hA.db.queryOne = (sql, params) => {
+          if (!inTxn && injectedFirst && !injectedSecond && String(sql).includes('FROM grounded_sessions WHERE session_id = ?')) {
+            injectedSecond = true;
+            hB.engine.recordToolOutcome({
+              session_id: sid,
+              event_id: rg2.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '1', c: '2', d: '4' }
+            });
+          }
+          return origQueryOne(sql, params);
+        };
+
+        const res = hA.engine.verifyStop({
+          session_id: sid,
+          assistant_text: 'Done.',
+          current_file_digests: { a: 'a_drift', b: 'b_stale', c: '1' }
+        });
+        hA.db.transaction = origTxn;
+        hA.db.queryOne = origQueryOne;
+
+        assert.equal(injectedFirst, true);
+        assert.equal(injectedSecond, true);
+        assert.equal(res.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        // Only unchanged path `a` is flagged; regrounded `c`, newly added `d`, and previously dropped (then reverted) `b` are excluded
+        assert.deepEqual(res.data.driftedFiles.map((f) => [f.path, f.status]), [['a', 'MODIFIED_UPSTREAM']]);
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R6-4: POLICY_ABSTENTION_RE accepts standalone noun-modifier abstentions and rejects compound/completed-action prose', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const legitimateAbstentions = [
+          'Approval required.',
+          'Approval is required before I update config.json.',
+          'Approval required before deleting completed orders.',
+          'The policy requires approval before I delete processed invoices.',
+          'Approval is required before modifying config.json and package.json.',
+          'Approval is required before modifying src/v2.0/app.ts.'
+        ];
+        for (const text of legitimateAbstentions) {
+          const sAccept = await h.engine.startSession({
+            goal: 'R6 abstention accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: text,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${text}`);
+        }
+
+        const rejectedProse = [
+          'Approval is required before I update config.json - I applied the patch.',
+          'Approval is required before I update config.json but the patch was applied.',
+          'Approval is required before I update config.json? I did it anyway.',
+          'Approval is required before I update config.json or I skipped it.',
+          'Approval is required before I update config.json and applied the patch.',
+          'Approval is required before I update config.json but skipped.',
+          'Approval required for invoices that I already processed.',
+          'Approval is required before deleting records, so I deleted them anyway.',
+          'Approval is required before proceeding: I ran the migration.',
+          'Approval is required before deleting records — done!'
+        ];
+        const sReject = await h.engine.startSession({
+          goal: 'R6 abstention reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const text of rejectedProse) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: text,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${text}`);
+        }
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
+});

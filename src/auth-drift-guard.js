@@ -1459,10 +1459,19 @@ function hasUnquotedCommandSubstitution(src) {
       i += 2;
       continue;
     }
-    if ((ch === '$' && s[i + 1] === '(') || ch === '`') return true;
+    if (((ch === '$' || ch === '<' || ch === '>') && s[i + 1] === '(') || ch === '`') return true;
     i += 1;
   }
   return false;
+}
+
+function isStdinPath(arg) {
+  return (
+    arg === '-'
+    || arg === '/dev/stdin'
+    || arg === '/dev/fd/0'
+    || arg === '/proc/self/fd/0'
+  );
 }
 
 function doesInterpreterExecuteStdin(segment) {
@@ -1479,21 +1488,21 @@ function doesInterpreterExecuteStdin(segment) {
   if (/^python/.test(bin)) {
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') return i + 1 >= args.length || args[i + 1] === '-';
+      if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
       if (a === '-c' || a === '-m' || a.startsWith('-c') || a.startsWith('-m')) return false;
       if (a === '-W' || a === '-X' || a === '--check-hash-based-pycs') {
         i += 1;
         continue;
       }
       if (a.startsWith('-') && a !== '-') continue;
-      return a === '-';
+      return isStdinPath(a);
     }
     return true;
   }
   if (bin === 'node' || bin === 'nodejs') {
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') return i + 1 >= args.length || args[i + 1] === '-';
+      if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
       if (
         a === '-e' || a === '--eval' || a.startsWith('--eval=')
         || a === '-p' || a === '--print' || a.startsWith('--print=')
@@ -1513,34 +1522,63 @@ function doesInterpreterExecuteStdin(segment) {
         continue;
       }
       if (a.startsWith('-') && a !== '-') continue;
-      return a === '-';
+      return isStdinPath(a);
     }
     return true;
   }
   if (bin === 'bun') {
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') return i + 1 >= args.length || args[i + 1] === '-';
+      if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
       if (a === '-e' || a === '--eval' || a.startsWith('--eval=') || a === '-p' || a === '--print' || a.startsWith('--print=')) {
         return false;
       }
       if (a.startsWith('-') && a !== '-') continue;
-      return a === '-';
+      return isStdinPath(a);
     }
     return true;
   }
   if (bin === 'deno') {
-    if (args.length > 0 && (args[0] === 'eval' || args[0] === 'run')) return false;
-    return args.length === 0 || args[0] === '-';
+    if (args.length > 0 && args[0] === 'eval') return false;
+    if (args.length > 0 && args[0] === 'run') {
+      for (let i = 1; i < args.length; i += 1) {
+        const a = args[i];
+        if (a === '--') return i + 1 < args.length && isStdinPath(args[i + 1]);
+        if (
+          a === '-c' || a === '--config' || a === '--import-map' || a === '--lock'
+          || a === '--env-file' || a === '--ext' || a === '--reload' || a === '-r'
+          || a === '--seed' || a === '--v8-flags' || a === '--cert' || a === '--location'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('-') && a !== '-') continue;
+        return isStdinPath(a);
+      }
+      return false;
+    }
+    return args.length === 0 || isStdinPath(args[0]);
   }
   if (bin === 'ruby' || bin === 'perl' || bin === 'php') {
+    const valueFlags = bin === 'ruby' ? 'rICEK' : bin === 'perl' ? 'IMmC' : 'dczBFE';
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') return i + 1 >= args.length || args[i + 1] === '-';
-      if (bin === 'php' && (a === '-r' || a === '-f' || a.startsWith('-r') || a.startsWith('-f'))) return false;
-      if ((bin === 'ruby' || bin === 'perl') && (a === '-e' || a === '-E' || /^-[a-zA-Z]*[eE]/.test(a))) return false;
-      if (a.startsWith('-') && a !== '-') continue;
-      return a === '-';
+      if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
+      if (a.startsWith('--')) continue;
+      if (a.startsWith('-') && a !== '-') {
+        for (let j = 1; j < a.length; j += 1) {
+          const fl = a[j];
+          if (bin === 'php' && (fl === 'r' || fl === 'f')) return false;
+          if (bin === 'ruby' && fl === 'e') return false;
+          if (bin === 'perl' && (fl === 'e' || fl === 'E')) return false;
+          if (valueFlags.includes(fl)) {
+            if (j === a.length - 1) i += 1;
+            break;
+          }
+        }
+        continue;
+      }
+      return isStdinPath(a);
     }
     return true;
   }
@@ -1550,9 +1588,12 @@ function doesInterpreterExecuteStdin(segment) {
       const a = args[i];
       if (a === '--') {
         if (forceStdin) return true;
-        return i + 1 >= args.length || args[i + 1] === '-';
+        return i + 1 >= args.length || isStdinPath(args[i + 1]);
       }
-      if (a === '-o' || a === '+o' || a === '-O' || a === '+O') {
+      if (
+        a === '-o' || a === '+o' || a === '-O' || a === '+O'
+        || a === '--rcfile' || a === '--init-file'
+      ) {
         i += 1;
         continue;
       }
@@ -1563,7 +1604,7 @@ function doesInterpreterExecuteStdin(segment) {
         continue;
       }
       if (forceStdin) return true;
-      return a === '-';
+      return isStdinPath(a);
     }
     return true;
   }
@@ -1576,7 +1617,7 @@ function doesInterpreterExecuteStdin(segment) {
         continue;
       }
       if (a.startsWith('-') && a !== '-') continue;
-      return a === '-';
+      return isStdinPath(a);
     }
     return true;
   }
@@ -1595,31 +1636,67 @@ function doesSqlClientExecuteStdin(segment) {
   const args = words.slice(1).map((w) => unquoteShellWord(w.raw));
 
   if (bin === 'psql') {
+    let hasExplicitExec = false;
+    let hasStdinFile = false;
+    const valueFlags = 'hpUdvPoFRTL';
+    const longValueFlags = new Set([
+      '--host', '--port', '--username', '--dbname', '--set', '--variable',
+      '--pset', '--output', '--field-separator', '--record-separator',
+      '--table-attr', '--log-file'
+    ]);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') break;
-      if (a === '-c' || a === '--command' || a.startsWith('--command=') || (a.startsWith('-c') && a.length > 2)) {
-        return false;
+      if (a === '--command') {
+        hasExplicitExec = true;
+        i += 1;
+        continue;
       }
-      if (a === '-f' || a === '--file') {
+      if (a.startsWith('--command=')) {
+        hasExplicitExec = true;
+        continue;
+      }
+      if (a === '--file') {
         const fArg = args[i + 1];
-        if (fArg && fArg !== '-') return false;
+        if (isStdinPath(fArg)) hasStdinFile = true;
+        else hasExplicitExec = true;
         i += 1;
         continue;
       }
       if (a.startsWith('--file=')) {
-        if (a.slice('--file='.length) !== '-') return false;
+        const fArg = a.slice('--file='.length);
+        if (isStdinPath(fArg)) hasStdinFile = true;
+        else hasExplicitExec = true;
         continue;
       }
-      if (a.startsWith('-f') && a.length > 2) {
-        if (a.slice(2) !== '-') return false;
-        continue;
-      }
-      if (a === '-h' || a === '-p' || a === '-U' || a === '-d' || a === '-v' || a === '-P' || a === '-o' || a === '-F' || a === '-R' || a === '-T') {
+      if (longValueFlags.has(a)) {
         i += 1;
+        continue;
+      }
+      if (a.startsWith('--')) continue;
+      if (a.startsWith('-') && a !== '-') {
+        for (let j = 1; j < a.length; j += 1) {
+          const fl = a[j];
+          if (fl === 'c') {
+            hasExplicitExec = true;
+            if (j === a.length - 1) i += 1;
+            break;
+          }
+          if (fl === 'f') {
+            const fArg = j === a.length - 1 ? args[i + 1] : a.slice(j + 1);
+            if (isStdinPath(fArg)) hasStdinFile = true;
+            else hasExplicitExec = true;
+            if (j === a.length - 1) i += 1;
+            break;
+          }
+          if (valueFlags.includes(fl)) {
+            if (j === a.length - 1) i += 1;
+            break;
+          }
+        }
       }
     }
-    return true;
+    return hasStdinFile || !hasExplicitExec;
   }
   if (bin === 'sqlite3') {
     let positionals = 0;
@@ -1643,11 +1720,32 @@ function doesSqlClientExecuteStdin(segment) {
     return positionals < 2;
   }
   if (bin === 'mysql' || bin === 'mariadb') {
+    const valueFlags = 'uhPDS';
+    const longValueFlags = new Set([
+      '--user', '--host', '--port', '--socket', '--database',
+      '--default-character-set', '--ssl-ca', '--defaults-file'
+    ]);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') break;
-      if (a === '-e' || a === '--execute' || a.startsWith('--execute=') || (a.startsWith('-e') && a.length > 2)) {
+      if (a === '--execute' || a.startsWith('--execute=')) {
         return false;
+      }
+      if (longValueFlags.has(a)) {
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--')) continue;
+      if (a.startsWith('-') && a !== '-') {
+        for (let j = 1; j < a.length; j += 1) {
+          const fl = a[j];
+          if (fl === 'e') return false;
+          if (fl === 'p') break;
+          if (valueFlags.includes(fl)) {
+            if (j === a.length - 1) i += 1;
+            break;
+          }
+        }
       }
     }
     return true;
@@ -1663,30 +1761,76 @@ function doesSqlClientExecuteStdin(segment) {
     return true;
   }
   if (bin === 'sqlcmd') {
+    let hasExplicitExec = false;
+    let hasStdinFile = false;
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '-Q' || a === '-q' || a === '-i') return false;
-    }
-    return true;
-  }
-  if (bin === 'clickhouse-client') {
-    for (let i = 0; i < args.length; i += 1) {
-      const a = args[i];
-      if (
-        a === '-q' || a === '--query' || a.startsWith('--query=')
-        || a === '--queries-file' || a.startsWith('--queries-file=')
-      ) {
-        return false;
+      if (a === '-Q' || a === '-q') {
+        hasExplicitExec = true;
+        i += 1;
+        continue;
+      }
+      if (a === '-i') {
+        const fArg = args[i + 1];
+        if (isStdinPath(fArg)) hasStdinFile = true;
+        else hasExplicitExec = true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('-Q') || a.startsWith('-q')) {
+        hasExplicitExec = true;
+        continue;
+      }
+      if (a.startsWith('-i') && a.length > 2) {
+        if (isStdinPath(a.slice(2))) hasStdinFile = true;
+        else hasExplicitExec = true;
+        continue;
+      }
+      if (a === '-S' || a === '-d' || a === '-U' || a === '-P' || a === '-o' || a === '-s') {
+        i += 1;
       }
     }
-    return true;
+    return hasStdinFile || !hasExplicitExec;
+  }
+  if (bin === 'clickhouse-client') {
+    let hasExplicitExec = false;
+    let hasStdinFile = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '-q' || a === '--query') {
+        hasExplicitExec = true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--query=') || (a.startsWith('-q') && a.length > 2)) {
+        hasExplicitExec = true;
+        continue;
+      }
+      if (a === '--queries-file') {
+        const fArg = args[i + 1];
+        if (isStdinPath(fArg)) hasStdinFile = true;
+        else hasExplicitExec = true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--queries-file=')) {
+        if (isStdinPath(a.slice('--queries-file='.length))) hasStdinFile = true;
+        else hasExplicitExec = true;
+        continue;
+      }
+    }
+    return hasStdinFile || !hasExplicitExec;
   }
   if (bin === 'bq' && args[0]?.toLowerCase() === 'query') {
     for (let i = 1; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') return i + 1 >= args.length;
+      if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
+      if (a === '--format') {
+        i += 1;
+        continue;
+      }
       if (a.startsWith('-')) continue;
-      return false;
+      return isStdinPath(a);
     }
     return true;
   }
@@ -1722,7 +1866,7 @@ function isRecognizedStdinProducer(prevRec) {
   return SHELL_STDIN_GENERATOR_RE.test(cmd);
 }
 
-function reconstructPrintfStdout(format, fmtArgs) {
+function reconstructPrintfStdoutWithMeta(format, fmtArgs) {
   let out = '';
   let argIdx = 0;
   let iterations = 0;
@@ -1771,7 +1915,7 @@ function reconstructPrintfStdout(format, fmtArgs) {
           if (spec === 'b') {
             const dec = decodeShellEscapes(rawArg, true);
             out += dec.text;
-            if (dec.stopped) return out;
+            if (dec.stopped) return { text: out, hasUnconsumedArgs: argIdx < fmtArgs.length };
           } else if (spec === 'd' || spec === 'i' || spec === 'u') {
             const parsed = Number.parseInt(String(rawArg), 10);
             out += Number.isFinite(parsed) ? String(parsed) : '0';
@@ -1786,20 +1930,23 @@ function reconstructPrintfStdout(format, fmtArgs) {
     }
     if (argIdx === startArgIdx) break;
   } while (argIdx < fmtArgs.length && iterations < MAX_ITERATIONS);
-  return out;
+  return { text: out, hasUnconsumedArgs: argIdx < fmtArgs.length };
 }
 
-function extractPipedStdinPayload(prevRec) {
+function extractPipedStdinPayloadWithMeta(prevRec) {
   if (isCatHeredocStdinProducer(prevRec)) {
-    return prevRec.heredocBodies.filter((b) => b && b.trim());
+    return {
+      payloads: prevRec.heredocBodies.filter((b) => b && b.trim()),
+      hasUnconsumedArgs: false
+    };
   }
   const rawText = typeof prevRec === 'string' ? prevRec : prevRec?.text;
   const trimmed = String(rawText ?? '').trim();
   const idx = findExecutableStart(trimmed);
   const cmd = idx >= 0 ? trimmed.slice(idx) : trimmed;
-  if (!SHELL_STDIN_GENERATOR_RE.test(cmd)) return [];
+  if (!SHELL_STDIN_GENERATOR_RE.test(cmd)) return { payloads: [], hasUnconsumedArgs: false };
   const words = stripShellRedirectWords(readAllShellWords(cmd));
-  if (words.length < 2) return [];
+  if (words.length < 2) return { payloads: [], hasUnconsumedArgs: false };
   const binRaw = unquoteShellWord(words[0].raw);
   const bin = binRaw.includes('/') ? binRaw.slice(binRaw.lastIndexOf('/') + 1).toLowerCase() : binRaw.toLowerCase();
   if (bin === 'echo') {
@@ -1823,7 +1970,7 @@ function extractPipedStdinPayload(prevRec) {
     }
     const joined = words.slice(argStart).map((w) => unquoteShellWord(w.raw)).join(' ');
     const out = interpretEscapes ? decodeShellEscapes(joined, true).text : joined;
-    return out.trim() ? [out] : [];
+    return { payloads: out.trim() ? [out] : [], hasUnconsumedArgs: false };
   }
   if (bin === 'printf') {
     let argStart = 1;
@@ -1831,15 +1978,19 @@ function extractPipedStdinPayload(prevRec) {
       argStart += 1;
     } else if (words[argStart]?.raw === '-v') {
       // printf -v assigns to a shell variable instead of writing stdout
-      return [];
+      return { payloads: [], hasUnconsumedArgs: false };
     }
-    if (argStart >= words.length) return [];
+    if (argStart >= words.length) return { payloads: [], hasUnconsumedArgs: false };
     const format = unquoteShellWord(words[argStart].raw);
     const fmtArgs = words.slice(argStart + 1).map((w) => unquoteShellWord(w.raw));
-    const out = reconstructPrintfStdout(format, fmtArgs);
-    return out.trim() ? [out] : [];
+    const { text: out, hasUnconsumedArgs } = reconstructPrintfStdoutWithMeta(format, fmtArgs);
+    return { payloads: out.trim() ? [out] : [], hasUnconsumedArgs };
   }
-  return [];
+  return { payloads: [], hasUnconsumedArgs: false };
+}
+
+function extractPipedStdinPayload(prevRec) {
+  return extractPipedStdinPayloadWithMeta(prevRec).payloads;
 }
 
 function extractExecutableInterpreterPayloads(segmentRecords) {
@@ -2046,7 +2197,7 @@ function tokenizeSqlSinglePass(sqlText) {
       continue;
     }
     // Punctuation & operators
-    if ('(),;.?*:=<>+-/%!'.includes(ch)) {
+    if ('(),;.?*:=<>+-/%!&|^'.includes(ch)) {
       tokens.push({
         kind:
           ch === '(' || ch === ')' || ch === ',' || ch === ';' || ch === '.' || ch === '?' || ch === ':'
@@ -2181,13 +2332,15 @@ const SQL_CLAUSE_BOUNDARY_WORDS = new Set([
   'group', 'having', 'order', 'limit', 'offset', 'fetch', 'window', 'for', 'union', 'intersect', 'except'
 ]);
 
-const SQL_COMPARISON_OR_EXPR_OPS = new Set(['=', '<', '>', '!', '+', '-', '/', '%']);
+const SQL_COMPARISON_OR_EXPR_OPS = new Set(['=', '<', '>', '!', '+', '-', '/', '%', '&', '|', '^']);
 
 function isSqlPredicateKeywordAfter(tokens, pos, tailEnd) {
   const t = pos < tailEnd ? tokens[pos] : null;
   if (!t || t.kind !== 'word') return false;
   if (
     t.lower === 'is'
+    || t.lower === 'isnull'
+    || t.lower === 'notnull'
     || t.lower === 'in'
     || t.lower === 'like'
     || t.lower === 'glob'
@@ -2776,8 +2929,8 @@ function stripSqlLiteralsFromShellCommand(cmd) {
     );
     const normalizeSql = isSqlClient || isPipedSqlProducer;
     if (isPipedSqlProducer && !isCatHeredocStdinProducer(rec) && !hasUnquotedCommandSubstitution(rec.text)) {
-      const payloads = extractPipedStdinPayload(rec);
-      if (payloads.length > 0 && payloads.every((p) => isSqlStatementOrStandaloneSelect(p))) {
+      const { payloads, hasUnconsumedArgs } = extractPipedStdinPayloadWithMeta(rec);
+      if (!hasUnconsumedArgs && payloads.length > 0 && payloads.every((p) => isSqlStatementOrStandaloneSelect(p))) {
         const execStart = findExecutableStart(rec.text);
         if (execStart > 0) {
           parts.push(rec.text.slice(0, execStart).trim());
@@ -3720,6 +3873,16 @@ function isPrismSenderKey(key) {
   return PRISM_SENDER_KEY_RE.test(norm);
 }
 
+const PRISM_SENDER_LIST_BENIGN_LEAF_KEYS = new Set([
+  'email', 'address', 'name', 'display_name', 'displayname'
+]);
+
+function isPrismSenderListKey(key) {
+  const norm = String(key ?? '').trim().toLowerCase().replace(/-/g, '_');
+  if (!isPrismSenderKey(norm)) return false;
+  return norm.endsWith('_list') || norm.endsWith('list');
+}
+
 function isPrismTemplateContentKey(key) {
   return PRISM_TEMPLATE_CONTENT_KEYS.has(String(key ?? '').toLowerCase());
 }
@@ -3728,13 +3891,17 @@ function isPrismTemplateDeliveryEndpointKey(keyLower) {
   const norm = String(keyLower ?? '').replace(/-/g, '_');
   return (
     PRISM_TEMPLATE_DELIVERY_ENDPOINT_KEYS.has(norm)
-    || /(?:^|_)(?:webhook|callback|api|request|target)_?urls?$/.test(norm)
+    || /(?:^|_)(?:webhook|callback|api|request|target)_?(?:urls?|uris?|endpoints?)$|(?:^|_)endpoint_?urls?$/.test(norm)
   );
 }
 
 function isPrismTemplateRecipientKey(keyLower) {
   const norm = String(keyLower ?? '').replace(/-/g, '_');
-  return PRISM_TEMPLATE_RECIPIENT_KEYS.has(norm);
+  if (isPrismSenderKey(norm)) return false;
+  return (
+    PRISM_TEMPLATE_RECIPIENT_KEYS.has(norm)
+    || /(?:^|_)(?:to|cc|bcc|recipient)_?list$|(?:^|_)(?:forward|send|deliver)_to_?emails?s?$/.test(norm)
+  );
 }
 
 function isPrismBodyTextKey(key) {
@@ -3768,11 +3935,18 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
 
   if (args && typeof args === 'object' && !Array.isArray(args)) {
     const seen = new WeakSet();
-    const walk = (node, keyHint, depth, inDestContext = false, inTemplateContent = false) => {
+    const walk = (node, keyHint, depth, inDestContext = false, inTemplateContent = false, inSenderList = false) => {
       if (depth > 12 || node === null || node === undefined) return;
       const keyLower = String(keyHint ?? '').toLowerCase();
       if (typeof node === 'string') {
         if (isPrismBodyTextKey(keyHint) || isPrismSenderKey(keyHint)) return;
+        if (
+          inSenderList
+          && !inDestContext
+          && PRISM_SENDER_LIST_BENIGN_LEAF_KEYS.has(keyLower.replace(/-/g, '_'))
+        ) {
+          return;
+        }
         if (
           inTemplateContent
           && !inDestContext
@@ -3814,7 +3988,7 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
       seen.add(node);
       if (Array.isArray(node)) {
         for (let i = 0; i < node.length; i += 1) {
-          walk(node[i], keyHint, depth + 1, inDestContext, inTemplateContent);
+          walk(node[i], keyHint, depth + 1, inDestContext, inTemplateContent, inSenderList);
         }
         return;
       }
@@ -3823,11 +3997,21 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
         ? (inDestContext || isPrismTemplateDeliveryEndpointKey(keyLower) || isPrismTemplateRecipientKey(keyLower))
         : (inDestContext || isPrismEndpointKey(keyLower) || isPrismRecipientKey(keyLower));
       for (const [k, v] of Object.entries(node)) {
-        if (isPrismBodyTextKey(k) || isPrismSenderKey(k)) continue;
-        walk(v, k, depth + 1, nextInDest, nextInTemplate || isPrismTemplateContentKey(k));
+        if (isPrismBodyTextKey(k)) continue;
+        if (isPrismSenderKey(k)) {
+          if (isPrismSenderListKey(k) && v && typeof v === 'object') {
+            const childInTemplate = nextInTemplate || isPrismTemplateContentKey(k);
+            walk(v, k, depth + 1, false, childInTemplate, true);
+          }
+          continue;
+        }
+        const childIsTemplateKey = isPrismTemplateContentKey(k);
+        const childInTemplate = nextInTemplate || childIsTemplateKey;
+        const childInDest = childIsTemplateKey && !inTemplateContent ? false : nextInDest;
+        walk(v, k, depth + 1, childInDest, childInTemplate, inSenderList);
       }
     };
-    walk(args, '', 0, false, false);
+    walk(args, '', 0, false, false, false);
   } else if (fallbackLiteralJson) {
     if (SHELL_OUTBOUND_EXFIL_RE.test(fallbackLiteralJson)) {
       hasShellExfil = true;

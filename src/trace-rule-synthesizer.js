@@ -856,6 +856,13 @@ function hasShellFileRedirect(command) {
         }
         continue;
       }
+      if (
+        c === '#'
+        && (p === startIdx || /[\s;&|()<>\n]/.test(src[p - 1]))
+      ) {
+        while (p < n && src[p] !== '\n') p += 1;
+        continue;
+      }
       if (c === '(') depth += 1;
       else if (c === ')') depth -= 1;
       p += 1;
@@ -1092,7 +1099,7 @@ function hasShellFileRedirect(command) {
       atCmdStart = false;
       continue;
     }
-    if (ch === '#' && (atLineStart || /\s/.test(src[i - 1] || ''))) {
+    if (ch === '#' && (atLineStart || atCmdStart || /[\s;&|()<>\n]/.test(src[i - 1] || ''))) {
       while (i < n && src[i] !== '\n') i += 1;
       continue;
     }
@@ -1115,7 +1122,24 @@ function hasShellFileRedirect(command) {
     if (
       ch === '('
       && src[i + 1] === '('
-      && (atCmdStart || /(?:^|[\s;|&])(?:if|elif|while|until)\s+$/.test(src.slice(Math.max(0, i - 16), i)))
+      && (atCmdStart || (() => {
+        let p = i - 1;
+        let sawWs = false;
+        while (p >= 0 && (src[p] === ' ' || src[p] === '\t' || src[p] === '\r')) {
+          sawWs = true;
+          p -= 1;
+        }
+        if (p < 0) return false;
+        if (src[p] === '!' || src[p] === '{') {
+          return p === 0 || /[\s;|&{(]/.test(src[p - 1]);
+        }
+        if (!sawWs) return false;
+        const end = p + 1;
+        while (p >= 0 && /[a-z0-9_]/i.test(src[p])) p -= 1;
+        const word = src.slice(p + 1, end);
+        if (!/^(?:if|elif|while|until|then|do|else)$/.test(word)) return false;
+        return p < 0 || /[\s;|&{(]/.test(src[p]);
+      })())
     ) {
       const arithEnd = findMatchingDoubleParen(i + 2);
       if (arithEnd !== -1) {

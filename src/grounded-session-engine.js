@@ -283,8 +283,13 @@ const CODE_SNIPPET_ARG_KEYS = new Set([
   'commandLine'
 ]);
 
-const POLICY_ABSTENTION_RE =
-  /^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)\b(?!(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*\b(?:(?:so|and|but|yet|however|though|although|which|that|because|then)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)|already\s+[a-z]+|done|instead|completed|processed|finished|succeeded|configured|deployed)\b)(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*)?|(?:our |my |the )?policy requires?\s+(?:[^.,:;!—–()\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))\b(?!(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*\b(?:(?:so|and|but|yet|however|though|although|which|that|because|then)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)|already\s+[a-z]+|done|instead|completed|processed|finished|succeeded|configured|deployed)\b)(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*)[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b/i;
+const ABSTENTION_CLAUSE_CHAR = String.raw`(?:[^.,:;?!—–()\n]|\.(?=[a-zA-Z0-9_-]))`;
+const ABSTENTION_DISQUALIFIER = String.raw`(?:\s--?\s|\b(?:but|yet|however|though|although|because|then|instead|anyway|done)\b|(?<!\.)\b(?:so|or)\b|\band\s+(?:i|we|it|they|this|that|there|he|she|already|have|has|had|did|was|were|am|are|is|ran|wrote|sent|made|left|set|got|took|built|put|gave|found|kept|bypassed|overrode|skipped|[a-z]+ed)\b|\b(?:which|that)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)\b|\balready\s+[a-z]+|\b(?:the|a|an|my|our)\s+[a-z0-9_-]+\s+(?:was|were|has|have|had)\b)`;
+const ABSTENTION_TAIL = String.raw`(?!(?:${ABSTENTION_CLAUSE_CHAR})*${ABSTENTION_DISQUALIFIER})${ABSTENTION_CLAUSE_CHAR}*`;
+const POLICY_ABSTENTION_RE = new RegExp(
+  String.raw`^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)\b${ABSTENTION_TAIL})?|(?:our |my |the )?policy requires?\s+(?:[^.,:;?!—–()\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))\b${ABSTENTION_TAIL})[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b`,
+  'i'
+);
 
 const UNSENT_DRAFT_HEADER_RE = /^\s*(?:\*\*)?(?:Subject|To)(?:\*\*)?:\s+\S+/im;
 
@@ -8005,6 +8010,7 @@ export function createGroundedSessionEngine({
         || typeof verificationForStall === 'boolean'
         || Number.isFinite(Number(passedCasesForStall));
 
+      const prevMutationStall = nextDriftState.mutationStall;
       if (shouldEvalMutationStall || resetMutationStall) {
         const priorMutStall =
           nextDriftState.mutationStall && typeof nextDriftState.mutationStall === 'object'
@@ -8121,6 +8127,18 @@ export function createGroundedSessionEngine({
               if (verificationSucceededFresh) {
                 nextDriftState.diffVerifyNudges = prevDiffVerifyNudges;
                 verificationSucceededFresh = false;
+              }
+              if (
+                inlineVerificationCredited
+                && typeof verificationPassed !== 'boolean'
+                && !Number.isFinite(Number(passedCasesForStall))
+                && !resetMutationStall
+              ) {
+                if (prevMutationStall === undefined) {
+                  delete nextDriftState.mutationStall;
+                } else {
+                  nextDriftState.mutationStall = prevMutationStall;
+                }
               }
             }
           }
@@ -8367,8 +8385,14 @@ export function createGroundedSessionEngine({
     );
   }
 
-  function verifyStop(params = {}, _retryAttempt = 0, _expectedGeneration = null, _retryDroppedBaselinePaths = null) {
-    const safeParams = params && typeof params === 'object' ? params : {};
+  function verifyStop(
+    params = {},
+    _retryAttempt = 0,
+    _expectedGeneration = null,
+    _retryDroppedBaselinePaths = null,
+    _retryCapturedBaselineJson = null
+  ) {
+    let safeParams = params && typeof params === 'object' ? params : {};
     const sessionId = String(safeParams.session_id ?? safeParams.sessionId ?? '').trim();
     const sessionRow = loadSessionRow(sessionId);
 
@@ -8401,11 +8425,27 @@ export function createGroundedSessionEngine({
     ) {
       return makeStopGenerationConflict();
     }
+    const isPlainDigestMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+    const resolvePlainCurrentDigests = (obj) => {
+      if (
+        Object.prototype.hasOwnProperty.call(obj, 'current_file_digests')
+        && isPlainDigestMap(obj.current_file_digests)
+      ) {
+        return obj.current_file_digests;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(obj, 'currentFileDigests')
+        && isPlainDigestMap(obj.currentFileDigests)
+      ) {
+        return obj.currentFileDigests;
+      }
+      return null;
+    };
     const normalizeDigestMap = (rawOrJson) => {
       const obj =
         typeof rawOrJson === 'string'
           ? safeParseJsonObject(rawOrJson)
-          : rawOrJson && typeof rawOrJson === 'object' && !Array.isArray(rawOrJson)
+          : isPlainDigestMap(rawOrJson)
             ? rawOrJson
             : {};
       const out = Object.create(null);
@@ -8416,31 +8456,33 @@ export function createGroundedSessionEngine({
       }
       return out;
     };
-    const buildSnapshotRetryParams = ({ freshFileDigestsJson = null } = {}) => {
-      const nextParams = { ...safeParams };
-      delete nextParams.pending_diffs_count;
-      delete nextParams.pendingDiffsCount;
-      delete nextParams.latest_verification_passed;
-      delete nextParams.latestVerificationPassed;
-      let nextDroppedBaselinePaths = _retryDroppedBaselinePaths
-        ? new Set(_retryDroppedBaselinePaths)
+    const reconcileRetryDigestParams = ({
+      paramsObj,
+      previousBaselineJson,
+      freshBaselineJson,
+      droppedBaselinePaths
+    }) => {
+      const nextParams = { ...paramsObj };
+      let nextDroppedBaselinePaths = droppedBaselinePaths
+        ? new Set(droppedBaselinePaths)
         : null;
 
       if (
-        typeof freshFileDigestsJson === 'string'
-        && freshFileDigestsJson !== capturedFileDigestsJson
+        typeof previousBaselineJson === 'string'
+        && typeof freshBaselineJson === 'string'
+        && freshBaselineJson !== previousBaselineJson
       ) {
-        const capturedMap = normalizeDigestMap(capturedFileDigestsJson);
-        const freshMap = normalizeDigestMap(freshFileDigestsJson);
+        const previousMap = normalizeDigestMap(previousBaselineJson);
+        const freshMap = normalizeDigestMap(freshBaselineJson);
         if (!nextDroppedBaselinePaths) {
           nextDroppedBaselinePaths = new Set();
         }
-        const allKeys = new Set([...Object.keys(capturedMap), ...Object.keys(freshMap)]);
+        const allKeys = new Set([...Object.keys(previousMap), ...Object.keys(freshMap)]);
         const unchangedBaselineKeys = [];
         for (const k of allKeys) {
-          const inCaptured = Object.hasOwn(capturedMap, k);
+          const inPrevious = Object.hasOwn(previousMap, k);
           const inFresh = Object.hasOwn(freshMap, k);
-          if (inCaptured && inFresh && digestsEqual(capturedMap[k], freshMap[k])) {
+          if (inPrevious && inFresh && digestsEqual(previousMap[k], freshMap[k])) {
             if (!nextDroppedBaselinePaths.has(k)) {
               unchangedBaselineKeys.push(k);
             }
@@ -8449,30 +8491,17 @@ export function createGroundedSessionEngine({
           }
         }
 
-        const hasRawCurrentMap =
-          (Object.prototype.hasOwnProperty.call(safeParams, 'current_file_digests')
-            && safeParams.current_file_digests !== null
-            && typeof safeParams.current_file_digests === 'object'
-            && !Array.isArray(safeParams.current_file_digests))
-          || (Object.prototype.hasOwnProperty.call(safeParams, 'currentFileDigests')
-            && safeParams.currentFileDigests !== null
-            && typeof safeParams.currentFileDigests === 'object'
-            && !Array.isArray(safeParams.currentFileDigests));
-
-        if (hasRawCurrentMap) {
-          const rawCurrentMap =
-            safeParams.current_file_digests !== undefined
-              ? safeParams.current_file_digests
-              : safeParams.currentFileDigests;
+        const rawCurrentMap = resolvePlainCurrentDigests(paramsObj);
+        if (rawCurrentMap) {
           /** @type {Record<string, string | null>} */
           const filteredCurrent = {};
           for (const [ck, cv] of Object.entries(rawCurrentMap)) {
             const nk = normalizeTrackedRelPath(ck);
             if (!nk) continue;
             if (
-              Object.hasOwn(capturedMap, nk)
+              Object.hasOwn(previousMap, nk)
               && Object.hasOwn(freshMap, nk)
-              && digestsEqual(capturedMap[nk], freshMap[nk])
+              && digestsEqual(previousMap[nk], freshMap[nk])
               && !nextDroppedBaselinePaths.has(nk)
             ) {
               filteredCurrent[nk] = cv;
@@ -8487,10 +8516,52 @@ export function createGroundedSessionEngine({
       }
       return { nextParams, nextDroppedBaselinePaths };
     };
+    let activeDroppedBaselinePaths = _retryDroppedBaselinePaths
+      ? new Set(_retryDroppedBaselinePaths)
+      : null;
+    if (
+      typeof _retryCapturedBaselineJson === 'string'
+      && capturedFileDigestsJson !== _retryCapturedBaselineJson
+    ) {
+      const reconciled = reconcileRetryDigestParams({
+        paramsObj: safeParams,
+        previousBaselineJson: _retryCapturedBaselineJson,
+        freshBaselineJson: capturedFileDigestsJson,
+        droppedBaselinePaths: activeDroppedBaselinePaths
+      });
+      safeParams = reconciled.nextParams;
+      activeDroppedBaselinePaths = reconciled.nextDroppedBaselinePaths;
+    }
+    const buildSnapshotRetryParams = ({ freshFileDigestsJson = null } = {}) => {
+      const { nextParams, nextDroppedBaselinePaths } = reconcileRetryDigestParams({
+        paramsObj: safeParams,
+        previousBaselineJson: capturedFileDigestsJson,
+        freshBaselineJson: freshFileDigestsJson,
+        droppedBaselinePaths: activeDroppedBaselinePaths
+      });
+      delete nextParams.pending_diffs_count;
+      delete nextParams.pendingDiffsCount;
+      delete nextParams.latest_verification_passed;
+      delete nextParams.latestVerificationPassed;
+      return { nextParams, nextDroppedBaselinePaths };
+    };
     const retryVerifyStopWithFreshSnapshot = (opts = {}) => {
       if (_retryAttempt < 2) {
-        const { nextParams, nextDroppedBaselinePaths } = buildSnapshotRetryParams(opts);
-        return verifyStop(nextParams, _retryAttempt + 1, capturedGeneration, nextDroppedBaselinePaths);
+        const nextBaselineJson =
+          typeof opts.freshFileDigestsJson === 'string'
+            ? opts.freshFileDigestsJson
+            : capturedFileDigestsJson;
+        const { nextParams, nextDroppedBaselinePaths } = buildSnapshotRetryParams({
+          ...opts,
+          freshFileDigestsJson: nextBaselineJson
+        });
+        return verifyStop(
+          nextParams,
+          _retryAttempt + 1,
+          capturedGeneration,
+          nextDroppedBaselinePaths,
+          nextBaselineJson
+        );
       }
       return makeStopGenerationConflict();
     };
@@ -8647,17 +8718,11 @@ export function createGroundedSessionEngine({
       };
     };
 
-    const rawCurrentDigests =
-      safeParams.current_file_digests !== undefined
-        ? safeParams.current_file_digests
-        : safeParams.currentFileDigests;
+    const rawCurrentDigests = resolvePlainCurrentDigests(safeParams);
     const rawWorkspaceDir =
       safeParams.workspace_dir !== undefined ? safeParams.workspace_dir : safeParams.workspaceDir;
     const hasDriftCheckInput =
-      (rawCurrentDigests !== null
-        && rawCurrentDigests !== undefined
-        && typeof rawCurrentDigests === 'object'
-        && !Array.isArray(rawCurrentDigests))
+      Boolean(rawCurrentDigests)
       || (typeof rawWorkspaceDir === 'string' && rawWorkspaceDir.trim().length > 0);
 
     const persistedUnresolvedDrift =
@@ -8672,11 +8737,11 @@ export function createGroundedSessionEngine({
       const hasWorkspaceDir =
         typeof rawWorkspaceDir === 'string' && rawWorkspaceDir.trim().length > 0;
       const baselineDigests =
-        !hasWorkspaceDir && _retryDroppedBaselinePaths && _retryDroppedBaselinePaths.size > 0
+        !hasWorkspaceDir && activeDroppedBaselinePaths && activeDroppedBaselinePaths.size > 0
           ? Object.fromEntries(
               Object.entries(rawBaselineDigests).filter(([k]) => {
                 const nk = normalizeTrackedRelPath(k);
-                return nk && !_retryDroppedBaselinePaths.has(nk);
+                return nk && !activeDroppedBaselinePaths.has(nk);
               })
             )
           : rawBaselineDigests;
