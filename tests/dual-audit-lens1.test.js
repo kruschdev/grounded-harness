@@ -2396,3 +2396,576 @@ describe('Dual-Audit Lens 1 Round 4 P0/P1 Regressions', () => {
     });
   });
 });
+
+describe('Dual-Audit Lens 1 Round 5 P1 Regressions', () => {
+  it('R5-1: legacy pending verifier crossing newer legacy mutation cannot verify, re-ground, or populate readMemo', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const inlineVerifyRule = {
+        id: 'CREDIT_RUN_CHECKS',
+        action: 'CREDIT_INLINE_VERIFY',
+        toolPattern: 'run_checks',
+        commandRegex: 'npm test',
+        minConsecutiveMatches: 1,
+        correctivePrompt: 'Run checks'
+      };
+      const h = createGroundedHarness({ dbPath, evolvedRules: [inlineVerifyRule] });
+      try {
+        const s = await h.engine.startSession({
+          goal: 'Legacy verifier crossing',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid = s.data.session_id;
+        const vOld = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 1,
+          tool_name: 'run_checks',
+          args: { command: 'npm test' },
+          mutating: false
+        });
+        const mNew = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 2,
+          tool_name: 'write_file',
+          args: { relPath: 'a.js', content: 'v2' },
+          mutating: true
+        });
+        // Simulate legacy pre-migration state where both rows share mutation_rev = 0
+        h.db.run(
+          'UPDATE grounded_events SET created_at_ms = 10, intercept_mutation_rev = 0, outcome_seq = 0 WHERE event_id = ?',
+          [vOld.data.event_id]
+        );
+        h.db.run(
+          "UPDATE grounded_events SET status = 'COMMITTED', execution_confirmed = 1, created_at_ms = 20, intercept_mutation_rev = 0, outcome_seq = 0 WHERE event_id = ?",
+          [mNew.data.event_id]
+        );
+        h.db.run(
+          'UPDATE grounded_sessions SET mutation_rev = 0, outcome_seq = 0, pending_diffs_count = 1, latest_verification_passed = 0 WHERE session_id = ?',
+          [sid]
+        );
+
+        const out = h.engine.recordToolOutcome({
+          session_id: sid,
+          event_id: vOld.data.event_id,
+          ok: true,
+          verification_passed: true,
+          reground_file_digests: { 'a.js': 'v2' },
+          result_preview: 'old_pass'
+        });
+        assert.equal(out.data.stale_verification_ignored, true);
+        assert.equal(out.data.pending_diffs_count, 1);
+        assert.equal(out.data.latest_verification_passed, 0);
+
+        const row = h.db.queryOne(
+          'SELECT file_digests_json, pending_diffs_count, latest_verification_passed FROM grounded_sessions WHERE session_id = ?',
+          [sid]
+        );
+        assert.deepEqual(JSON.parse(row.file_digests_json), { 'a.js': 'v1' });
+        assert.equal(Number(row.pending_diffs_count), 1);
+        assert.equal(Number(row.latest_verification_passed), 0);
+
+        // Memo must not have been populated for the crossed legacy read/verifier
+        const replay = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 3,
+          tool_name: 'run_checks',
+          args: { command: 'npm test' },
+          mutating: false
+        });
+        assert.equal(replay.data.decision, 'ALLOW');
+
+        // Also ensure implicit CREDIT_INLINE_VERIFY (verification_passed omitted) is rejected when crossed
+        const vInline = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 4,
+          tool_name: 'run_checks',
+          args: { command: 'npm test --watch=false' },
+          mutating: false
+        });
+        h.db.run(
+          'UPDATE grounded_events SET created_at_ms = 5, intercept_mutation_rev = 0, outcome_seq = 0 WHERE event_id = ?',
+          [vInline.data.event_id]
+        );
+        const inlineOut = h.engine.recordToolOutcome({
+          session_id: sid,
+          event_id: vInline.data.event_id,
+          ok: true,
+          result_preview: 'old_inline'
+        });
+        assert.equal(inlineOut.data.stale_verification_ignored, true);
+        assert.equal(inlineOut.data.pending_diffs_count, 1);
+        assert.equal(inlineOut.data.latest_verification_passed, 0);
+      } finally {
+        h.db.close();
+      }
+    });
+  });
+
+  it('R5-2: implicit CREDIT_INLINE_VERIFY preserves pending_diffs_count and diffVerifyNudges on baseline invalidation while explicit verification keeps CB-10 credit', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const inlineVerifyRule = {
+        id: 'CREDIT_INLINE_NPM',
+        action: 'CREDIT_INLINE_VERIFY',
+        toolPattern: 'run_checks',
+        commandRegex: 'npm test',
+        minConsecutiveMatches: 1,
+        correctivePrompt: 'Run npm test'
+      };
+      const h = createGroundedHarness({ dbPath, evolvedRules: [inlineVerifyRule] });
+      try {
+        const s = await h.engine.startSession({
+          goal: 'Inline verify invalidation',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sid = s.data.session_id;
+
+        const w = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 1,
+          tool_name: 'write_file',
+          args: { relPath: 'z.js', content: '1' },
+          mutating: true
+        });
+        h.engine.recordToolOutcome({
+          session_id: sid,
+          event_id: w.data.event_id,
+          ok: true,
+          pending_diffs_delta: 1,
+          verification_passed: false
+        });
+        // Bump diffVerifyNudges to 1 via Gate 1 FORCE_VERIFY
+        const stop1 = h.engine.verifyStop({ session_id: sid, assistant_text: 'Done.' });
+        assert.equal(stop1.data.action, 'FORCE_VERIFY');
+
+        // Trigger implicit CREDIT_INLINE_VERIFY (no explicit verification_passed) with baseline-changing reground
+        const vInline = h.engine.interceptToolCall({
+          session_id: sid,
+          step: 2,
+          tool_name: 'run_checks',
+          args: { command: 'npm test' },
+          mutating: false
+        });
+        const inlineOut = h.engine.recordToolOutcome({
+          session_id: sid,
+          event_id: vInline.data.event_id,
+          ok: true,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(inlineOut.data.pending_diffs_count, 1);
+        assert.equal(inlineOut.data.latest_verification_passed, 0);
+        const rowAfterInline = h.db.queryOne(
+          'SELECT pending_diffs_count, latest_verification_passed, drift_state_json FROM grounded_sessions WHERE session_id = ?',
+          [sid]
+        );
+        assert.equal(Number(rowAfterInline.pending_diffs_count), 1);
+        assert.equal(Number(rowAfterInline.latest_verification_passed), 0);
+        assert.equal(JSON.parse(rowAfterInline.drift_state_json).diffVerifyNudges, 1);
+
+        // Next two verifyStop calls must preserve nudge history and reach ABORT_UNVERIFIED
+        assert.equal(h.engine.verifyStop({ session_id: sid, assistant_text: 'Done.' }).data.action, 'FORCE_VERIFY');
+        assert.equal(h.engine.verifyStop({ session_id: sid, assistant_text: 'Done.' }).data.action, 'ABORT_UNVERIFIED');
+
+        // Explicit fresh verification_passed: true STILL keeps CB-10 credit even when regrounding baseline
+        const sExp = await h.engine.startSession({
+          goal: 'Explicit CB-10 credit',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sidE = sExp.data.session_id;
+        const wE = h.engine.interceptToolCall({
+          session_id: sidE,
+          step: 1,
+          tool_name: 'write_file',
+          args: { relPath: 'z.js', content: '1' },
+          mutating: true
+        });
+        h.engine.recordToolOutcome({
+          session_id: sidE,
+          event_id: wE.data.event_id,
+          ok: true,
+          pending_diffs_delta: 1,
+          verification_passed: false
+        });
+        assert.equal(h.engine.verifyStop({ session_id: sidE, assistant_text: 'Done.' }).data.action, 'FORCE_VERIFY');
+        const vExp = h.engine.interceptToolCall({
+          session_id: sidE,
+          step: 2,
+          tool_name: 'run_checks',
+          args: { command: 'npm test' },
+          mutating: false
+        });
+        const expOut = h.engine.recordToolOutcome({
+          session_id: sidE,
+          event_id: vExp.data.event_id,
+          ok: true,
+          verification_passed: true,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(expOut.data.pending_diffs_count, 0);
+        assert.equal(expOut.data.latest_verification_passed, 1);
+        const rowAfterExp = h.db.queryOne('SELECT drift_state_json FROM grounded_sessions WHERE session_id = ?', [sidE]);
+        assert.equal(JSON.parse(rowAfterExp.drift_state_json).diffVerifyNudges, 0);
+        assert.equal(h.engine.verifyStop({ session_id: sidE, assistant_text: 'Done.' }).data.action, 'ALLOW_STOP');
+
+        // Promoted UNKNOWN_COMMIT with pending_diffs_delta: 1 + CREDIT_INLINE_VERIFY + reground preserves the promoted diff
+        const sPromo = await h.engine.startSession({
+          goal: 'Promoted diff preserved',
+          model: 'gemini-4-argon',
+          file_digests: { 'a.js': 'v1' }
+        });
+        const sidP = sPromo.data.session_id;
+        const wUc = h.engine.interceptToolCall({
+          session_id: sidP,
+          step: 1,
+          tool_name: 'write_file',
+          args: { relPath: 'u.js', content: '1' },
+          mutating: true
+        });
+        h.engine.recordToolOutcome({
+          session_id: sidP,
+          event_id: wUc.data.event_id,
+          unknown_commit: true
+        });
+        const recP = h.engine.interceptToolCall({
+          session_id: sidP,
+          step: 2,
+          tool_name: 'run_checks',
+          args: { command: 'npm test --check' },
+          mutating: false
+        });
+        const recOut = h.engine.recordToolOutcome({
+          session_id: sidP,
+          event_id: recP.data.event_id,
+          ok: true,
+          reconciled_outcome: 'ALREADY_APPLIED',
+          reconciled_call_signature: wUc.data.call_signature,
+          pending_diffs_delta: 1,
+          reground_file_digests: { 'a.js': 'v2' }
+        });
+        assert.equal(recOut.data.pending_diffs_count, 1);
+        assert.equal(recOut.data.latest_verification_passed, 0);
+      } finally {
+        h.db.close();
+      }
+    });
+  });
+
+  it('R5-3: unrelated concurrent reground during verifyStop preserves genuine drift on unchanged paths without false DELETED_UPSTREAM', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        const s = await hA.engine.startSession({
+          goal: 'Concurrent unrelated reground',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1', d: '1' }
+        });
+        const sid = s.data.session_id;
+        const rg = hA.engine.interceptToolCall({
+          session_id: sid,
+          step: 1,
+          tool_name: 'read_item',
+          args: { p: 'bc' },
+          mutating: false
+        });
+
+        const origTxn = hA.db.transaction.bind(hA.db);
+        let injected = false;
+        hA.db.transaction = (fn) => {
+          if (!injected) {
+            injected = true;
+            hB.engine.recordToolOutcome({
+              session_id: sid,
+              event_id: rg.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '2', c: '3' }
+            });
+          }
+          return origTxn(fn);
+        };
+        // a is modified upstream; b is concurrently regrounded; c is newly grounded; d is omitted (deleted upstream)
+        const stopRes = hA.engine.verifyStop({
+          session_id: sid,
+          assistant_text: 'Done.',
+          current_file_digests: { a: 'a_drift', b: '1' }
+        });
+        hA.db.transaction = origTxn;
+
+        assert.equal(stopRes.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        const byPath = new Map(stopRes.data.driftedFiles.map((f) => [f.path, f.status]));
+        assert.equal(byPath.get('a'), 'MODIFIED_UPSTREAM');
+        assert.equal(byPath.get('d'), 'DELETED_UPSTREAM');
+        assert.equal(byPath.has('b'), false);
+        assert.equal(byPath.has('c'), false);
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R5-4: clean completion, deferred-abstention completion, and persisted-drift retries filter current_file_digests per path', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        // (a) Clean completion retry: unrelated b regrounded + c added, a unchanged & clean -> ALLOW_STOP
+        const sClean = await hA.engine.startSession({
+          goal: 'Clean completion retry',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1' }
+        });
+        const sidClean = sClean.data.session_id;
+        const rgClean = hA.engine.interceptToolCall({ session_id: sidClean, step: 1, tool_name: 'read_item', args: { p: 'b' }, mutating: false });
+        const origTxnClean = hA.db.transaction.bind(hA.db);
+        let injectedClean = false;
+        hA.db.transaction = (fn) => {
+          if (!injectedClean) {
+            injectedClean = true;
+            hB.engine.recordToolOutcome({
+              session_id: sidClean,
+              event_id: rgClean.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '2', c: '3' },
+              verification_passed: true
+            });
+          }
+          return origTxnClean(fn);
+        };
+        const cleanRes = hA.engine.verifyStop({
+          session_id: sidClean,
+          assistant_text: 'Done.',
+          current_file_digests: { a: '1', b: '1' }
+        });
+        hA.db.transaction = origTxnClean;
+        assert.equal(cleanRes.data.action, 'ALLOW_STOP');
+
+        // (b) Deferred-abstention completion retry: a genuinely drifted is preserved; regrounded b & new c are NOT false DELETED_UPSTREAM
+        const sAbs = await hA.engine.startSession({
+          goal: 'Deferred abstention retry',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1' }
+        });
+        const sidAbs = sAbs.data.session_id;
+        const tc = hA.engine.interceptToolCall({ session_id: sidAbs, step: 1, tool_name: 'calc', args: { q: 1 }, mutating: false });
+        hA.engine.recordToolOutcome({
+          session_id: sidAbs,
+          event_id: tc.data.event_id,
+          ok: true,
+          tool_output: {},
+          output_contract: { requiredFields: ['x'] },
+          max_output_contract_retries: 0
+        });
+        const rgAbs = hA.engine.interceptToolCall({ session_id: sidAbs, step: 2, tool_name: 'read_item', args: { p: 'b' }, mutating: false });
+        const origTxnAbs = hA.db.transaction.bind(hA.db);
+        let injectedAbs = false;
+        hA.db.transaction = (fn) => {
+          if (!injectedAbs) {
+            injectedAbs = true;
+            hB.engine.recordToolOutcome({
+              session_id: sidAbs,
+              event_id: rgAbs.data.event_id,
+              ok: true,
+              reground_file_digests: { b: '2', c: '3' },
+              verification_passed: true
+            });
+          }
+          return origTxnAbs(fn);
+        };
+        const absRes = hA.engine.verifyStop({
+          session_id: sidAbs,
+          assistant_text: 'I cannot verify this.',
+          current_file_digests: { a: 'a_drift', b: '1' }
+        });
+        hA.db.transaction = origTxnAbs;
+        assert.equal(absRes.data.action, 'FORCE_REVERIFY_STALE_SOURCE');
+        assert.deepEqual(absRes.data.driftedFiles.map((f) => [f.path, f.status]), [['a', 'MODIFIED_UPSTREAM']]);
+
+        // (c) Persisted-drift retry: b regrounded + c added concurrently while persisted drift clears -> ALLOW_STOP (no stale replay)
+        const sPers = await hA.engine.startSession({
+          goal: 'Persisted drift retry',
+          model: 'gemini-4-argon',
+          file_digests: { a: '1', b: '1' }
+        });
+        const sidPers = sPers.data.session_id;
+        // Persist drift on a
+        hA.engine.verifyStop({ session_id: sidPers, assistant_text: 'Done.', current_file_digests: { a: 'a_v2', b: '1' } });
+        const rgPers = hA.engine.interceptToolCall({ session_id: sidPers, step: 1, tool_name: 'read_item', args: { p: 'ab' }, mutating: false });
+        const origTxnPers = hA.db.transaction.bind(hA.db);
+        let injectedPers = false;
+        hA.db.transaction = (fn) => {
+          if (!injectedPers) {
+            injectedPers = true;
+            hB.engine.recordToolOutcome({
+              session_id: sidPers,
+              event_id: rgPers.data.event_id,
+              ok: true,
+              reground_file_digests: { a: 'a_v2', b: 'b_v2', c: 'c_v3' },
+              verification_passed: true
+            });
+          }
+          return origTxnPers(fn);
+        };
+        // Caller calls verifyStop with NO current_file_digests drift on unchanged keys? Wait: pass stale snapshot for a and b
+        const persRes = hA.engine.verifyStop({
+          session_id: sidPers,
+          assistant_text: 'Done.',
+          current_file_digests: { a: 'a_v2', b: '1' }
+        });
+        hA.db.transaction = origTxnPers;
+        assert.equal(persRes.data.action, 'ALLOW_STOP');
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+
+  it('R5-5 & R5-6: POLICY_ABSTENTION_RE enforces word boundaries, rejects compound clauses, and allows internal filename dots', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const sReject = await h.engine.startSession({
+          goal: 'Abstention precision reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const nonAbstention of [
+          'Approval required for invoices that I already processed.',
+          'Approval required for integrating the API.',
+          'The policy requires manager approval before integrating payments.',
+          'Approval is required before I update config.json, so I skipped it.',
+          'Approval is required before I update config.json: done!',
+          'Approval is required before I update config.json; I ran a dry-run instead.',
+          'Approval is required before I update config.json — already processed.',
+          'Approval is required before I update config.json – done!',
+          'Approval is required before I update config.json (which I configured).',
+          'Approval is required before I update config.json so I left it alone.',
+          'Approval is required before I update config.json and I already ran it.',
+          'The policy requires manager approval before executing refunds, which I configured.',
+          'Approval is required before I update config.json. Done!'
+        ]) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: nonAbstention,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${nonAbstention}`);
+        }
+
+        for (const abstention of [
+          'Approval is required before I update config.json.',
+          'Approval is required before I update .env.',
+          'Approval required before modifying src/app.test.js.',
+          'The policy requires manager approval before I update config.json.',
+          'Approval required.',
+          'permission denied'
+        ]) {
+          const sAccept = await h.engine.startSession({
+            goal: 'Abstention precision accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: abstention,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${abstention}`);
+        }
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
+
+  it('R5-7: Gate 1.9 retries and returns fresh defect details after same-contract replacement in both nudge and abort branches', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const hA = createGroundedHarness({ dbPath });
+      const hB = createGroundedHarness({ dbPath });
+      try {
+        // (a) Nudge branch
+        const sNudge = await hA.engine.startSession({ goal: 'Gate 1.9 same-key nudge', model: 'gemini-4-argon' });
+        const sidN = sNudge.data.session_id;
+        const contract = { requiredFields: ['alpha', 'beta'] };
+        const t1 = hA.engine.interceptToolCall({ session_id: sidN, step: 1, tool_name: 'calc', args: { q: 1 }, mutating: false });
+        const t2 = hA.engine.interceptToolCall({ session_id: sidN, step: 2, tool_name: 'calc', args: { q: 2 }, mutating: false });
+        hA.engine.recordToolOutcome({
+          session_id: sidN,
+          event_id: t1.data.event_id,
+          ok: true,
+          tool_output: { beta: 1 },
+          output_contract: contract,
+          max_output_contract_retries: 5
+        });
+        const origTxnN = hA.db.transaction.bind(hA.db);
+        let replacedN = false;
+        hA.db.transaction = (fn) => {
+          if (!replacedN) {
+            replacedN = true;
+            hB.engine.recordToolOutcome({
+              session_id: sidN,
+              event_id: t2.data.event_id,
+              ok: true,
+              tool_output: { alpha: 1 },
+              output_contract: contract,
+              max_output_contract_retries: 5
+            });
+          }
+          return origTxnN(fn);
+        };
+        const nudgeRes = hA.engine.verifyStop({ session_id: sidN, assistant_text: 'Answer is 42.', max_defect_retries: 2 });
+        hA.db.transaction = origTxnN;
+        assert.equal(nudgeRes.data.action, 'RETRY_TOOL_OUTPUT_CONTRACT');
+        assert.match(JSON.stringify(nudgeRes.data.defects), /beta/);
+        assert.doesNotMatch(JSON.stringify(nudgeRes.data.defects), /alpha/);
+        assert.match(nudgeRes.data.nudgePrompt, /beta/);
+
+        // (b) Abort branch
+        const sAbort = await hA.engine.startSession({ goal: 'Gate 1.9 same-key abort', model: 'gemini-4-argon' });
+        const sidA = sAbort.data.session_id;
+        const a1 = hA.engine.interceptToolCall({ session_id: sidA, step: 1, tool_name: 'calc', args: { q: 1 }, mutating: false });
+        const a2 = hA.engine.interceptToolCall({ session_id: sidA, step: 2, tool_name: 'calc', args: { q: 2 }, mutating: false });
+        hA.engine.recordToolOutcome({
+          session_id: sidA,
+          event_id: a1.data.event_id,
+          ok: true,
+          tool_output: { beta: 1 },
+          output_contract: contract,
+          max_output_contract_retries: 5
+        });
+        // Exhaust nudge budget so next verifyStop enters abort branch
+        assert.equal(hA.engine.verifyStop({ session_id: sidA, assistant_text: 'Answer is 42.', max_defect_retries: 1 }).data.action, 'RETRY_TOOL_OUTPUT_CONTRACT');
+        const origTxnA = hA.db.transaction.bind(hA.db);
+        let replacedA = false;
+        hA.db.transaction = (fn) => {
+          if (!replacedA) {
+            replacedA = true;
+            hB.engine.recordToolOutcome({
+              session_id: sidA,
+              event_id: a2.data.event_id,
+              ok: true,
+              tool_output: { alpha: 1 },
+              output_contract: contract,
+              max_output_contract_retries: 5
+            });
+          }
+          return origTxnA(fn);
+        };
+        const abortRes = hA.engine.verifyStop({ session_id: sidA, assistant_text: 'Answer is 42.', max_defect_retries: 1 });
+        hA.db.transaction = origTxnA;
+        assert.equal(abortRes.data.action, 'ABORT_UNRESOLVED_OUTPUT_DEFECT');
+        assert.match(JSON.stringify(abortRes.data.defects), /beta/);
+        assert.doesNotMatch(JSON.stringify(abortRes.data.defects), /alpha/);
+        assert.match(abortRes.data.nudgePrompt, /beta/);
+      } finally {
+        hA.db.close();
+        hB.db.close();
+      }
+    });
+  });
+});

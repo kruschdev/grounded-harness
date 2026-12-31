@@ -809,6 +809,159 @@ function hasShellFileRedirect(command) {
   const n = src.length;
   let i = 0;
   let atLineStart = true;
+  let atCmdStart = true;
+
+  const findMatchingParen = (startIdx) => {
+    let p = startIdx;
+    let depth = 1;
+    while (p < n && depth > 0) {
+      const c = src[p];
+      if (c === "'") {
+        p += 1;
+        while (p < n && src[p] !== "'") p += 1;
+        if (p < n) p += 1;
+        continue;
+      }
+      if (c === '"') {
+        p += 1;
+        while (p < n) {
+          if (src[p] === '\\' && p + 1 < n) {
+            p += 2;
+            continue;
+          }
+          if (src[p] === '"') {
+            p += 1;
+            break;
+          }
+          p += 1;
+        }
+        continue;
+      }
+      if (c === '\\' && p + 1 < n) {
+        p += 2;
+        continue;
+      }
+      if (c === '`') {
+        p += 1;
+        while (p < n) {
+          if (src[p] === '\\' && p + 1 < n) {
+            p += 2;
+            continue;
+          }
+          if (src[p] === '`') {
+            p += 1;
+            break;
+          }
+          p += 1;
+        }
+        continue;
+      }
+      if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+      p += 1;
+    }
+    return depth === 0 ? p - 1 : -1;
+  };
+
+  const findMatchingDoubleParen = (startIdx) => {
+    let p = startIdx;
+    let depth = 0;
+    while (p < n) {
+      const c = src[p];
+      if (c === "'") {
+        p += 1;
+        while (p < n && src[p] !== "'") p += 1;
+        if (p < n) p += 1;
+        continue;
+      }
+      if (c === '"') {
+        p += 1;
+        while (p < n) {
+          if (src[p] === '\\' && p + 1 < n) {
+            p += 2;
+            continue;
+          }
+          if (src[p] === '"') {
+            p += 1;
+            break;
+          }
+          p += 1;
+        }
+        continue;
+      }
+      if (c === '\\' && p + 1 < n) {
+        p += 2;
+        continue;
+      }
+      if (c === '(') {
+        depth += 1;
+        p += 1;
+        continue;
+      }
+      if (c === ')') {
+        if (depth === 0 && src[p + 1] === ')') return p + 2;
+        if (depth > 0) depth -= 1;
+        p += 1;
+        continue;
+      }
+      p += 1;
+    }
+    return -1;
+  };
+
+  const hasRedirectInArithmeticSpan = (startIdx, endIdx) => {
+    let p = startIdx;
+    while (p < endIdx) {
+      if (src[p] === '\\' && p + 1 < endIdx) {
+        p += 2;
+        continue;
+      }
+      if (src[p] === '$' && src[p + 1] === '(') {
+        if (src[p + 2] === '(') {
+          const innerClose = findMatchingDoubleParen(p + 3);
+          if (innerClose !== -1 && innerClose <= endIdx) {
+            if (hasRedirectInArithmeticSpan(p + 3, innerClose - 2)) return true;
+            p = innerClose;
+            continue;
+          }
+        } else {
+          const closeParen = findMatchingParen(p + 2);
+          if (closeParen !== -1 && closeParen < endIdx) {
+            if (hasShellFileRedirect(src.slice(p + 2, closeParen))) return true;
+            p = closeParen + 1;
+            continue;
+          }
+        }
+      }
+      if (src[p] === '`') {
+        let bt = p + 1;
+        let inner = '';
+        while (bt < endIdx) {
+          if (src[bt] === '\\' && bt + 1 < endIdx) {
+            const nxt = src[bt + 1];
+            if (nxt === '`' || nxt === '\\' || nxt === '$') {
+              inner += nxt;
+              bt += 2;
+              continue;
+            }
+            inner += '\\' + nxt;
+            bt += 2;
+            continue;
+          }
+          if (src[bt] === '`') break;
+          inner += src[bt];
+          bt += 1;
+        }
+        if (bt < endIdx) {
+          if (hasShellFileRedirect(inner)) return true;
+          p = bt + 1;
+          continue;
+        }
+      }
+      p += 1;
+    }
+    return false;
+  };
 
   const readRedirectTarget = (startIdx) => {
     let p = startIdx;
@@ -871,6 +1024,7 @@ function hasShellFileRedirect(command) {
       while (i < n && src[i] !== "'") i += 1;
       if (i < n) i += 1;
       atLineStart = false;
+      atCmdStart = false;
       continue;
     }
     if (ch === '"') {
@@ -880,6 +1034,48 @@ function hasShellFileRedirect(command) {
           i += 2;
           continue;
         }
+        if (src[i] === '$' && src[i + 1] === '(') {
+          if (src[i + 2] === '(') {
+            const arithEnd = findMatchingDoubleParen(i + 3);
+            if (arithEnd !== -1) {
+              if (hasRedirectInArithmeticSpan(i + 3, arithEnd - 2)) return true;
+              i = arithEnd;
+              continue;
+            }
+          } else {
+            const closeParen = findMatchingParen(i + 2);
+            if (closeParen !== -1) {
+              if (hasShellFileRedirect(src.slice(i + 2, closeParen))) return true;
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+        if (src[i] === '`') {
+          let btEnd = i + 1;
+          let inner = '';
+          while (btEnd < n) {
+            if (src[btEnd] === '\\' && btEnd + 1 < n) {
+              const next = src[btEnd + 1];
+              if (next === '`' || next === '\\' || next === '$') {
+                inner += next;
+                btEnd += 2;
+                continue;
+              }
+              inner += '\\' + next;
+              btEnd += 2;
+              continue;
+            }
+            if (src[btEnd] === '`') break;
+            inner += src[btEnd];
+            btEnd += 1;
+          }
+          if (btEnd < n) {
+            if (hasShellFileRedirect(inner)) return true;
+            i = btEnd + 1;
+            continue;
+          }
+        }
         if (src[i] === '"') {
           i += 1;
           break;
@@ -887,11 +1083,13 @@ function hasShellFileRedirect(command) {
         i += 1;
       }
       atLineStart = false;
+      atCmdStart = false;
       continue;
     }
     if (ch === '\\' && i + 1 < n) {
       i += 2;
       atLineStart = false;
+      atCmdStart = false;
       continue;
     }
     if (ch === '#' && (atLineStart || /\s/.test(src[i - 1] || ''))) {
@@ -901,15 +1099,44 @@ function hasShellFileRedirect(command) {
     if (ch === '\n') {
       i += 1;
       atLineStart = true;
+      atCmdStart = true;
       continue;
+    }
+    if (ch === '$' && src[i + 1] === '(' && src[i + 2] === '(') {
+      const arithEnd = findMatchingDoubleParen(i + 3);
+      if (arithEnd !== -1) {
+        if (hasRedirectInArithmeticSpan(i + 3, arithEnd - 2)) return true;
+        i = arithEnd;
+        atLineStart = false;
+        atCmdStart = false;
+        continue;
+      }
+    }
+    if (
+      ch === '('
+      && src[i + 1] === '('
+      && (atCmdStart || /(?:^|[\s;|&])(?:if|elif|while|until)\s+$/.test(src.slice(Math.max(0, i - 16), i)))
+    ) {
+      const arithEnd = findMatchingDoubleParen(i + 2);
+      if (arithEnd !== -1) {
+        if (hasRedirectInArithmeticSpan(i + 2, arithEnd - 2)) return true;
+        i = arithEnd;
+        atLineStart = false;
+        atCmdStart = false;
+        continue;
+      }
     }
     if (ch === '&' && src[i + 1] === '>') {
       let p = i + 2;
       if (src[p] === '>') p += 1;
+      let wsP = p;
+      while (wsP < n && (src[wsP] === ' ' || src[wsP] === '\t')) wsP += 1;
+      if (src[wsP] === '(') return true;
       const { target, end } = readRedirectTarget(p);
       if (target && target !== '/dev/null') return true;
       i = end;
       atLineStart = false;
+      atCmdStart = false;
       continue;
     }
     if (ch === '>') {
@@ -921,20 +1148,37 @@ function hasShellFileRedirect(command) {
         isDup = true;
         p += 1;
       }
+      let wsP = p;
+      while (wsP < n && (src[wsP] === ' ' || src[wsP] === '\t')) wsP += 1;
+      if (!isDup && src[wsP] === '(') return true;
       const { target, end } = readRedirectTarget(p);
       if (target) {
         if (isDup && (/^\d+$/.test(target) || target === '-')) {
           i = end;
           atLineStart = false;
+          atCmdStart = false;
           continue;
         }
         if (target !== '/dev/null') return true;
       }
       i = end;
       atLineStart = false;
+      atCmdStart = false;
       continue;
     }
-    atLineStart = ch === ' ' || ch === '\t' || ch === '\r';
+    if (ch === ';' || ch === '|' || ch === '&') {
+      atLineStart = false;
+      atCmdStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    atLineStart = false;
+    atCmdStart = false;
     i += 1;
   }
   return false;

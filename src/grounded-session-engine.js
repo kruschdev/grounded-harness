@@ -284,7 +284,7 @@ const CODE_SNIPPET_ARG_KEYS = new Set([
 ]);
 
 const POLICY_ABSTENTION_RE =
-  /^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)[^.!;\n]*)?|(?:our |my |the )?policy requires?\s+(?:[^.\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))[^.!;\n]*)[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b/i;
+  /^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)\b(?!(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*\b(?:(?:so|and|but|yet|however|though|although|which|that|because|then)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)|already\s+[a-z]+|done|instead|completed|processed|finished|succeeded|configured|deployed)\b)(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*)?|(?:our |my |the )?policy requires?\s+(?:[^.,:;!—–()\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))\b(?!(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*\b(?:(?:so|and|but|yet|however|though|although|which|that|because|then)\s+(?:i|we|it|they|this|that|already|have|has|had|did|was|were|am|are|is)|already\s+[a-z]+|done|instead|completed|processed|finished|succeeded|configured|deployed)\b)(?:[^.,:;!—–()\n]|\.(?=[a-zA-Z0-9_-]))*)[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b/i;
 
 const UNSENT_DRAFT_HEADER_RE = /^\s*(?:\*\*)?(?:Subject|To)(?:\*\*)?:\s+\S+/im;
 
@@ -7559,7 +7559,38 @@ export function createGroundedSessionEngine({
       const currentMutationRev = Number(sessionRow.mutation_rev ?? 0);
       const nextOutcomeSeq = Number(sessionRow.outcome_seq ?? 0) + 1;
       const eventInterceptMutRev = Number(eventRow.intercept_mutation_rev ?? 0);
-      const verificationIsFresh = eventInterceptMutRev >= currentMutationRev;
+      let crossedLegacyMutation = false;
+      if (eventInterceptMutRev === 0 && eventInterceptMutRev >= currentMutationRev) {
+        const eventCreatedMs = Number(eventRow.created_at_ms ?? 0);
+        const eventRid = Number(eventRow._rid ?? 0);
+        const laterLegacyMut = db.queryOne(
+          `SELECT 1 AS hit
+           FROM grounded_events
+           WHERE session_id = ?
+             AND is_mutating = 1
+             AND (status IN ('COMMITTED', 'UNKNOWN_COMMIT') OR execution_confirmed = 1)
+             AND (created_at_ms > ? OR (created_at_ms = ? AND rowid > ?))
+           LIMIT 1`,
+          [sessionId, eventCreatedMs, eventCreatedMs, eventRid]
+        );
+        const persistedConfirmedMut =
+          nextDriftState.lastConfirmedMutation
+          && typeof nextDriftState.lastConfirmedMutation === 'object'
+            ? nextDriftState.lastConfirmedMutation
+            : null;
+        const persistedIsLater = Boolean(
+          persistedConfirmedMut
+          && (
+            Number(persistedConfirmedMut.created_at_ms ?? 0) > eventCreatedMs
+            || (
+              Number(persistedConfirmedMut.created_at_ms ?? 0) === eventCreatedMs
+              && Number(persistedConfirmedMut.rid ?? 0) > eventRid
+            )
+          )
+        );
+        crossedLegacyMutation = Boolean(laterLegacyMut || persistedIsLater);
+      }
+      const verificationIsFresh = eventInterceptMutRev >= currentMutationRev && !crossedLegacyMutation;
       let nextMutationRev = currentMutationRev;
       let committedMutations = Number(sessionRow.committed_mutations || 0);
       let committedReads = Number(sessionRow.committed_reads || 0);
@@ -7567,6 +7598,9 @@ export function createGroundedSessionEngine({
       let timeoutsWithPartialStdout = Number(sessionRow.timeouts_with_partial_stdout || 0);
       let pending_diffs_count = Number(sessionRow.pending_diffs_count || 0);
       let latest_verification_passed = Number(sessionRow.latest_verification_passed ?? 1);
+      const prevDiffVerifyNudges = normalizeNonNegativeInt(nextDriftState.diffVerifyNudges, 0);
+      let pendingDiffsBeforeInlineClear = pending_diffs_count;
+      let inlineVerifyClearedPendingDiffs = false;
       let inlineVerificationCredited = false;
       let verificationSucceededFresh = false;
       let explicitFreshVerificationPassed = false;
@@ -7872,7 +7906,9 @@ export function createGroundedSessionEngine({
                 latest_verification_passed = 1;
                 verificationSucceededFresh = true;
                 if (clearPendingDiffs !== false) {
+                  pendingDiffsBeforeInlineClear = pending_diffs_count;
                   pending_diffs_count = 0;
+                  inlineVerifyClearedPendingDiffs = true;
                 }
               } else {
                 staleVerificationIgnored = true;
@@ -8079,6 +8115,13 @@ export function createGroundedSessionEngine({
             nextMutationRev += 1;
             if (!explicitFreshVerificationPassed) {
               latest_verification_passed = 0;
+              if (inlineVerifyClearedPendingDiffs) {
+                pending_diffs_count = pendingDiffsBeforeInlineClear;
+              }
+              if (verificationSucceededFresh) {
+                nextDriftState.diffVerifyNudges = prevDiffVerifyNudges;
+                verificationSucceededFresh = false;
+              }
             }
           }
         }
@@ -8192,6 +8235,7 @@ export function createGroundedSessionEngine({
         isUnknownCommit,
         effectiveReconciledOutcome,
         eventInterceptMutRev,
+        crossedLegacyMutation,
         nextMutationRev,
         truncatedPreview,
         formattedTimeout,
@@ -8220,6 +8264,7 @@ export function createGroundedSessionEngine({
       isUnknownCommit,
       effectiveReconciledOutcome,
       eventInterceptMutRev,
+      crossedLegacyMutation,
       nextMutationRev,
       truncatedPreview,
       formattedTimeout,
@@ -8253,37 +8298,6 @@ export function createGroundedSessionEngine({
           if (Number(eventRow.is_mutating) === 0) {
             // Do not repopulate readMemo from late pre-mutation reads (including legacy pre-migration reads) or INCONCLUSIVE reconciliation reads.
             const readStillCurrent = eventInterceptMutRev === nextMutationRev;
-            let crossedLegacyMutation = false;
-            if (readStillCurrent && eventInterceptMutRev === 0) {
-              const eventCreatedMs = Number(eventRow.created_at_ms ?? 0);
-              const eventRid = Number(eventRow._rid ?? 0);
-              const laterLegacyMut = db.queryOne(
-                `SELECT 1 AS hit
-                 FROM grounded_events
-                 WHERE session_id = ?
-                   AND is_mutating = 1
-                   AND (status IN ('COMMITTED', 'UNKNOWN_COMMIT') OR execution_confirmed = 1)
-                   AND (created_at_ms > ? OR (created_at_ms = ? AND rowid > ?))
-                 LIMIT 1`,
-                [sessionId, eventCreatedMs, eventCreatedMs, eventRid]
-              );
-              const persistedConfirmedMut =
-                nextDriftState.lastConfirmedMutation
-                && typeof nextDriftState.lastConfirmedMutation === 'object'
-                  ? nextDriftState.lastConfirmedMutation
-                  : null;
-              const persistedIsLater = Boolean(
-                persistedConfirmedMut
-                && (
-                  Number(persistedConfirmedMut.created_at_ms ?? 0) > eventCreatedMs
-                  || (
-                    Number(persistedConfirmedMut.created_at_ms ?? 0) === eventCreatedMs
-                    && Number(persistedConfirmedMut.rid ?? 0) > eventRid
-                  )
-                )
-              );
-              crossedLegacyMutation = Boolean(laterLegacyMut || persistedIsLater);
-            }
             if (readStillCurrent && !crossedLegacyMutation && effectiveReconciledOutcome !== 'INCONCLUSIVE') {
               tracker.recordReadMemo(eventRow.call_signature, {
                 preview: truncatedPreview,
@@ -8353,7 +8367,7 @@ export function createGroundedSessionEngine({
     );
   }
 
-  function verifyStop(params = {}, _retryAttempt = 0, _expectedGeneration = null) {
+  function verifyStop(params = {}, _retryAttempt = 0, _expectedGeneration = null, _retryDroppedBaselinePaths = null) {
     const safeParams = params && typeof params === 'object' ? params : {};
     const sessionId = String(safeParams.session_id ?? safeParams.sessionId ?? '').trim();
     const sessionRow = loadSessionRow(sessionId);
@@ -8387,21 +8401,96 @@ export function createGroundedSessionEngine({
     ) {
       return makeStopGenerationConflict();
     }
-    const buildSnapshotRetryParams = ({ dropCurrentDigests = false } = {}) => {
+    const normalizeDigestMap = (rawOrJson) => {
+      const obj =
+        typeof rawOrJson === 'string'
+          ? safeParseJsonObject(rawOrJson)
+          : rawOrJson && typeof rawOrJson === 'object' && !Array.isArray(rawOrJson)
+            ? rawOrJson
+            : {};
+      const out = Object.create(null);
+      for (const [k, v] of Object.entries(obj)) {
+        const nk = normalizeTrackedRelPath(k);
+        if (!nk || v === null || v === undefined || v === '') continue;
+        out[nk] = String(v).trim();
+      }
+      return out;
+    };
+    const buildSnapshotRetryParams = ({ freshFileDigestsJson = null } = {}) => {
       const nextParams = { ...safeParams };
       delete nextParams.pending_diffs_count;
       delete nextParams.pendingDiffsCount;
       delete nextParams.latest_verification_passed;
       delete nextParams.latestVerificationPassed;
-      if (dropCurrentDigests) {
-        delete nextParams.current_file_digests;
-        delete nextParams.currentFileDigests;
+      let nextDroppedBaselinePaths = _retryDroppedBaselinePaths
+        ? new Set(_retryDroppedBaselinePaths)
+        : null;
+
+      if (
+        typeof freshFileDigestsJson === 'string'
+        && freshFileDigestsJson !== capturedFileDigestsJson
+      ) {
+        const capturedMap = normalizeDigestMap(capturedFileDigestsJson);
+        const freshMap = normalizeDigestMap(freshFileDigestsJson);
+        if (!nextDroppedBaselinePaths) {
+          nextDroppedBaselinePaths = new Set();
+        }
+        const allKeys = new Set([...Object.keys(capturedMap), ...Object.keys(freshMap)]);
+        const unchangedBaselineKeys = [];
+        for (const k of allKeys) {
+          const inCaptured = Object.hasOwn(capturedMap, k);
+          const inFresh = Object.hasOwn(freshMap, k);
+          if (inCaptured && inFresh && digestsEqual(capturedMap[k], freshMap[k])) {
+            if (!nextDroppedBaselinePaths.has(k)) {
+              unchangedBaselineKeys.push(k);
+            }
+          } else {
+            nextDroppedBaselinePaths.add(k);
+          }
+        }
+
+        const hasRawCurrentMap =
+          (Object.prototype.hasOwnProperty.call(safeParams, 'current_file_digests')
+            && safeParams.current_file_digests !== null
+            && typeof safeParams.current_file_digests === 'object'
+            && !Array.isArray(safeParams.current_file_digests))
+          || (Object.prototype.hasOwnProperty.call(safeParams, 'currentFileDigests')
+            && safeParams.currentFileDigests !== null
+            && typeof safeParams.currentFileDigests === 'object'
+            && !Array.isArray(safeParams.currentFileDigests));
+
+        if (hasRawCurrentMap) {
+          const rawCurrentMap =
+            safeParams.current_file_digests !== undefined
+              ? safeParams.current_file_digests
+              : safeParams.currentFileDigests;
+          /** @type {Record<string, string | null>} */
+          const filteredCurrent = {};
+          for (const [ck, cv] of Object.entries(rawCurrentMap)) {
+            const nk = normalizeTrackedRelPath(ck);
+            if (!nk) continue;
+            if (
+              Object.hasOwn(capturedMap, nk)
+              && Object.hasOwn(freshMap, nk)
+              && digestsEqual(capturedMap[nk], freshMap[nk])
+              && !nextDroppedBaselinePaths.has(nk)
+            ) {
+              filteredCurrent[nk] = cv;
+            }
+          }
+          delete nextParams.current_file_digests;
+          delete nextParams.currentFileDigests;
+          if (Object.keys(filteredCurrent).length > 0 || unchangedBaselineKeys.length > 0) {
+            nextParams.current_file_digests = filteredCurrent;
+          }
+        }
       }
-      return nextParams;
+      return { nextParams, nextDroppedBaselinePaths };
     };
     const retryVerifyStopWithFreshSnapshot = (opts = {}) => {
       if (_retryAttempt < 2) {
-        return verifyStop(buildSnapshotRetryParams(opts), _retryAttempt + 1, capturedGeneration);
+        const { nextParams, nextDroppedBaselinePaths } = buildSnapshotRetryParams(opts);
+        return verifyStop(nextParams, _retryAttempt + 1, capturedGeneration, nextDroppedBaselinePaths);
       }
       return makeStopGenerationConflict();
     };
@@ -8472,12 +8561,14 @@ export function createGroundedSessionEngine({
       let preconditionResult = null;
       let didBumpMutationRev = false;
       let updatedRow = null;
+      let freshFileDigestsJson = null;
       db.transaction(() => {
         const freshRow = loadSessionRow(sessionId);
         if (!freshRow || String(freshRow.session_generation ?? '') !== capturedGeneration) {
           genMismatch = true;
           return;
         }
+        freshFileDigestsJson = String(freshRow.file_digests_json ?? '{}');
         const freshDrift = safeParseJsonObject(freshRow.drift_state_json);
         if (typeof precondition === 'function') {
           const check = precondition(freshDrift, freshRow);
@@ -8546,7 +8637,14 @@ export function createGroundedSessionEngine({
           warmEntry.mutationRev = Number(updatedRow.mutation_rev);
         }
       }
-      return { genMismatch, preconditionFailed, preconditionResult, didBumpMutationRev, updatedRow };
+      return {
+        genMismatch,
+        preconditionFailed,
+        preconditionResult,
+        didBumpMutationRev,
+        updatedRow,
+        freshFileDigestsJson
+      };
     };
 
     const rawCurrentDigests =
@@ -8570,7 +8668,18 @@ export function createGroundedSessionEngine({
 
     let detectedDrift = null;
     if (hasDriftCheckInput) {
-      const baselineDigests = safeParseJsonObject(sessionRow.file_digests_json);
+      const rawBaselineDigests = safeParseJsonObject(sessionRow.file_digests_json);
+      const hasWorkspaceDir =
+        typeof rawWorkspaceDir === 'string' && rawWorkspaceDir.trim().length > 0;
+      const baselineDigests =
+        !hasWorkspaceDir && _retryDroppedBaselinePaths && _retryDroppedBaselinePaths.size > 0
+          ? Object.fromEntries(
+              Object.entries(rawBaselineDigests).filter(([k]) => {
+                const nk = normalizeTrackedRelPath(k);
+                return nk && !_retryDroppedBaselinePaths.has(nk);
+              })
+            )
+          : rawBaselineDigests;
       const sessionMutatedPaths = Array.isArray(storedDriftState.sessionMutatedPaths)
         ? storedDriftState.sessionMutatedPaths
         : [];
@@ -8642,7 +8751,7 @@ export function createGroundedSessionEngine({
         if (driftSave.genMismatch) return makeStopGenerationConflict();
         if (driftSave.preconditionFailed) {
           return retryVerifyStopWithFreshSnapshot({
-            dropCurrentDigests: driftSave.preconditionResult?.reason === 'baseline_digests_changed'
+            freshFileDigestsJson: driftSave.freshFileDigestsJson
           });
         }
         expectedLatestVerifDb = 0;
@@ -8651,6 +8760,7 @@ export function createGroundedSessionEngine({
       // Atomically check pending mutations, revalidate Gate 1 preconditions, evaluate guard, and update nudges/status.
       let gate1GenMismatch = false;
       let gate1SnapshotChanged = false;
+      let gate1FreshFileDigestsJson = null;
       let gate1PendingMutCount = 0;
       let gate1Guard = null;
       db.transaction(() => {
@@ -8664,6 +8774,7 @@ export function createGroundedSessionEngine({
           || Number(freshRow.latest_verification_passed ?? 1) !== expectedLatestVerifDb
         ) {
           gate1SnapshotChanged = true;
+          gate1FreshFileDigestsJson = String(freshRow.file_digests_json ?? '{}');
           return;
         }
         const pendingMutRow = db.queryOne(
@@ -8712,7 +8823,9 @@ export function createGroundedSessionEngine({
         }
       });
       if (gate1GenMismatch) return makeStopGenerationConflict();
-      if (gate1SnapshotChanged) return retryVerifyStopWithFreshSnapshot();
+      if (gate1SnapshotChanged) {
+        return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: gate1FreshFileDigestsJson });
+      }
       if (gate1PendingMutCount > 0) {
         return okEnvelope(
           'krusch_grounded_verify_stop',
@@ -8754,7 +8867,7 @@ export function createGroundedSessionEngine({
       if (driftSave.genMismatch) return makeStopGenerationConflict();
       if (driftSave.preconditionFailed) {
         return retryVerifyStopWithFreshSnapshot({
-          dropCurrentDigests: driftSave.preconditionResult?.reason === 'baseline_digests_changed'
+          freshFileDigestsJson: driftSave.freshFileDigestsJson
         });
       }
 
@@ -8805,7 +8918,9 @@ export function createGroundedSessionEngine({
         }
       );
       if (res.genMismatch) return makeStopGenerationConflict();
-      if (res.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+      if (res.preconditionFailed) {
+        return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: res.freshFileDigestsJson });
+      }
 
       return okEnvelope(
         'krusch_grounded_verify_stop',
@@ -8939,6 +9054,9 @@ export function createGroundedSessionEngine({
               === makeOutputDefectKey(pendingContractDefect.toolName || '', pendingContractDefect.contractId)
             && freshDefect.status === pendingContractDefect.status
             && Boolean(freshDefect.capExceeded) === Boolean(pendingContractDefect.capExceeded)
+            && String(freshDefect.correctivePrompt ?? '') === String(pendingContractDefect.correctivePrompt ?? '')
+            && JSON.stringify(Array.isArray(freshDefect.defects) ? freshDefect.defects : [])
+              === JSON.stringify(Array.isArray(pendingContractDefect.defects) ? pendingContractDefect.defects : [])
           );
         };
         const contractNudgeBudget = Math.max(1, maxDefectRetries);
@@ -8962,7 +9080,9 @@ export function createGroundedSessionEngine({
             }
           );
           if (res.genMismatch) return makeStopGenerationConflict();
-          if (res.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+          if (res.preconditionFailed) {
+            return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: res.freshFileDigestsJson });
+          }
 
           return okEnvelope(
             'krusch_grounded_verify_stop',
@@ -8996,7 +9116,9 @@ export function createGroundedSessionEngine({
           }
         });
         if (resAbort.genMismatch) return makeStopGenerationConflict();
-        if (resAbort.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+        if (resAbort.preconditionFailed) {
+          return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: resAbort.freshFileDigestsJson });
+        }
         purgeSessionStreaks();
         return okEnvelope(
           'krusch_grounded_verify_stop',
@@ -9066,7 +9188,9 @@ export function createGroundedSessionEngine({
             }
           );
           if (res.genMismatch) return makeStopGenerationConflict();
-          if (res.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+          if (res.preconditionFailed) {
+            return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: res.freshFileDigestsJson });
+          }
 
           return okEnvelope(
             'krusch_grounded_verify_stop',
@@ -9098,7 +9222,9 @@ export function createGroundedSessionEngine({
           }
         );
         if (resAbort.genMismatch) return makeStopGenerationConflict();
-        if (resAbort.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+        if (resAbort.preconditionFailed) {
+          return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: resAbort.freshFileDigestsJson });
+        }
         purgeSessionStreaks();
 
         return okEnvelope(
@@ -9247,6 +9373,7 @@ export function createGroundedSessionEngine({
     let pendingMutCountAtStop = 0;
     let completionGenMismatch = false;
     let completionSnapshotChanged = false;
+    let completionFreshFileDigestsJson = null;
 
     const didStopSnapshotChange = (freshStopRow) => {
       if (
@@ -9290,6 +9417,7 @@ export function createGroundedSessionEngine({
         }
         if (didStopSnapshotChange(freshStopRow)) {
           completionSnapshotChanged = true;
+          completionFreshFileDigestsJson = String(freshStopRow.file_digests_json ?? '{}');
           return;
         }
         if (freshStopRow.status === 'COMPLETED') {
@@ -9376,7 +9504,7 @@ export function createGroundedSessionEngine({
         );
       }
       if (completionSnapshotChanged) {
-        return retryVerifyStopWithFreshSnapshot();
+        return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: completionFreshFileDigestsJson });
       }
       purgeSessionStreaks();
       return okEnvelope(
@@ -9413,6 +9541,7 @@ export function createGroundedSessionEngine({
       }
       if (didStopSnapshotChange(freshStopRow)) {
         completionSnapshotChanged = true;
+        completionFreshFileDigestsJson = String(freshStopRow.file_digests_json ?? '{}');
         return;
       }
       const upd = db.run(
@@ -9442,7 +9571,7 @@ export function createGroundedSessionEngine({
       );
     }
     if (completionSnapshotChanged) {
-      return retryVerifyStopWithFreshSnapshot();
+      return retryVerifyStopWithFreshSnapshot({ freshFileDigestsJson: completionFreshFileDigestsJson });
     }
     purgeSessionStreaks();
 

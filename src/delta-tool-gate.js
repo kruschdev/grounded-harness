@@ -547,6 +547,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
   const defects = [];
   const loadedFunctions = new Set();
   const loadedMcpTools = new Set();
+  const loadedQualifiedOnlyMcpTools = new Set();
   const loadedMcpServers = new Set();
   const explicitMcpServerNames = new Set();
   const loadedToolNames = new Set();
@@ -640,11 +641,14 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     }
 
     if (allowMcp && (entryType === 'mcp_server_tool' || entryType === 'mcp_tool' || serverName)) {
-      if (serverName) explicitMcpServerNames.add(serverName);
-      const resolved = resolveMcpTuple(serverName, rawName);
-      if (!resolved.ambiguous && resolved.serverName && resolved.toolName) {
-        loadedMcpTools.add(mcpToolKey(resolved.serverName, resolved.toolName));
-        loadedToolNames.add(resolved.qualifiedName);
+      if (serverName) {
+        explicitMcpServerNames.add(serverName);
+        if (rawName) {
+          loadedMcpTools.add(mcpToolKey(serverName, rawName));
+          loadedToolNames.add(`${serverName}:${rawName}`);
+        }
+      } else if (rawName && rawName.includes(':')) {
+        loadedQualifiedOnlyMcpTools.add(rawName);
       }
       return;
     }
@@ -749,7 +753,23 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
         resolved.matchesDeferredServer ||
         (resolved.qualifiedName && deferredSet.has(resolved.qualifiedName))
       );
-      if (requiresSearch && (!toolKey || !loadedMcpTools.has(toolKey))) {
+      const isLoadedMcpTool = (key) => {
+        if (!key) return false;
+        if (loadedMcpTools.has(key)) return true;
+        for (const qualifiedName of loadedQualifiedOnlyMcpTools) {
+          const candidate = resolveMcpTuple('', qualifiedName);
+          if (
+            !candidate.ambiguous &&
+            candidate.serverName &&
+            candidate.toolName &&
+            mcpToolKey(candidate.serverName, candidate.toolName) === key
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (requiresSearch && !isLoadedMcpTool(toolKey)) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,
@@ -771,6 +791,13 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       toolName: null,
       detail: `tool_search_call "${callId}" at index ${callIdx} has no matching tool_search_result step; loaded schemas would be lost on replay.`
     });
+  }
+
+  for (const qualifiedName of loadedQualifiedOnlyMcpTools) {
+    const resolved = resolveMcpTuple('', qualifiedName);
+    if (!resolved.ambiguous && resolved.serverName && resolved.toolName) {
+      loadedToolNames.add(resolved.qualifiedName);
+    }
   }
 
   return {
