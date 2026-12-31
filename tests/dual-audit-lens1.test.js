@@ -3558,4 +3558,83 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
       }
     });
   });
+
+  it('R9-1: POLICY_ABSTENTION_RE scopes adverb-file exemption without suppressing -ly/quantifier subject clauses and preserves passive participial noun modifiers', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const acceptList = [
+          'Approval required before deleting the orders and the invoices issued in April.',
+          'Approval required before deleting the orders and the records created on Monday.',
+          'Approval required before deleting the logs and the backups stored in S3.',
+          'Approval required before modifying config.json and the files linked to it.',
+          'Approval required before deleting the files uploaded to S3.',
+          'Approval required before modifying config.json and the recently updated shared.js.'
+        ];
+        for (const text of acceptList) {
+          const sAccept = await h.engine.startSession({
+            goal: 'R9-1 abstention accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: text,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${text}`);
+        }
+
+        const rejectList = [
+          'Approval is required before proceeding and the nightly build passed.',
+          'Approval is required before proceeding and the daily backup completed successfully.',
+          'Approval is required before proceeding and the daily backup failed.',
+          'Approval is required before proceeding and the weekly tests passed on CI.',
+          'Approval is required before proceeding and the newly added tests passed.',
+          'Approval is required before proceeding and the monthly report failed.',
+          'Approval is required before proceeding and the most recent migration completed.',
+          'Approval is required before proceeding and the recently updated script ran.',
+          'Approval is required before proceeding and the newly created service crashed.',
+          'Approval is required before proceeding and the only test failed.',
+          'Approval is required before proceeding and the just-deployed service crashed.',
+          'Approval is required before proceeding and your daily job was triggered.',
+          'Approval is required before proceeding and the recently updated shared.js crashed.'
+        ];
+        const sReject = await h.engine.startSession({
+          goal: 'R9-1 abstention reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const text of rejectList) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: text,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${text}`);
+        }
+
+        for (const slashText of [
+          'Approval required before proceeding and updated ' + '/'.repeat(40000) + '!',
+          'Approval required before proceeding and the recently updated ' + '/'.repeat(40000) + '!'
+        ]) {
+          const t0 = performance.now();
+          const rSlash = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: slashText,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          const elapsedMs = performance.now() - t0;
+          assert.ok(elapsedMs < 50, `Expected <50ms on 40k slash run, got ${elapsedMs.toFixed(2)}ms`);
+          assert.ok(rSlash.ok);
+        }
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
 });
