@@ -189,7 +189,11 @@ export const GROUNDED_MCP_TOOLS = [
       properties: {
         session_id: { type: 'string', description: 'Active grounded session ID.' },
         event_id: { type: 'string', description: 'Event ID returned by krusch_grounded_intercept.' },
-        call_signature: { type: 'string', description: 'Fallback 64-char call signature.' },
+        session_generation: {
+          type: 'string',
+          description: 'Session generation returned by startSession/intercept; required when omitting event_id.'
+        },
+        call_signature: { type: 'string', description: 'Fallback 64-char call signature (requires session_generation when event_id is omitted).' },
         ok: { type: 'boolean', description: 'Whether the underlying tool succeeded.' },
         result_preview: { type: 'string', description: 'Bounded preview cached for read memoization.' },
         timed_out: { type: 'boolean', description: 'Whether sandbox/subprocess execution timed out.' },

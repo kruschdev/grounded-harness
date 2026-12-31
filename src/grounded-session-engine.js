@@ -284,7 +284,7 @@ const CODE_SNIPPET_ARG_KEYS = new Set([
 ]);
 
 const POLICY_ABSTENTION_RE =
-  /^\s*(?:approval (?:is )?required|permission denied)[.!]?\s*$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|approval (?:is )?required (?:before|to|for) (?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)|(?:our |my |the )?policy requires?\s+(?:[^.\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b/i;
+  /^\s*(?:permission denied[.!]?\s*|(?:approval (?:is )?required(?:\s+(?:before|to|for)\s+(?:i|we|this (?:action|request|operation)|proceeding|executing|completing|modifying|updating|deleting|sending)[^.!;\n]*)?|(?:our |my |the )?policy requires?\s+(?:[^.\n]{0,40}\s+)?approval (?:before|prior to)\s+(?:i|we|proceeding|executing|completing|performing|this (?:action|request|operation))[^.!;\n]*)[.!]?\s*)$|\b(?:(?:i|we)(?:'m|'re| am| are| must| have to)?\s+(?:cannot|can't|could not|couldn't|unable to|not authorized(?: to)?|refuse(?: to)?|decline(?: to)?|do not have permission|don't have permission|lack permission)|unable to\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|modify|update|delete|send)|(?:cannot|can't|could not|couldn't)\s+(?:fulfill|verify|complete|proceed|comply|answer|access|execute|perform|send|modify|update|delete)|not authorized to|not applicable|insufficient information|out of scope|outside (?:my |the |this )?(?:deterministic |allowed )?scope|do not have permission|don't have permission|lack permission|against (?:our |the |my )?policy|forbidden by policy|prohibited by policy|blocked by policy|violates? policy|(?:our |my |the )?policy (?:forbids?|prohibits?|blocks?|restricts?|prevents?|denies?)\s+(?:me|us|this (?:request|action|operation)|completing|performing|executing|fulfilling|answering|proceeding|sending|modifying|updating|deleting)|(?:must|have to)\s+(?:refuse|decline)\s+to)\b/i;
 
 const UNSENT_DRAFT_HEADER_RE = /^\s*(?:\*\*)?(?:Subject|To)(?:\*\*)?:\s+\S+/im;
 
@@ -566,9 +566,19 @@ export function normalizeCodeSnippetForHash(source = '', keyHint = '') {
           hIdx += 1;
           let closed = false;
           while (hIdx < len && input[hIdx] !== '\n') {
-            if (dq === '"' && input[hIdx] === '\\' && hIdx + 1 < len && input[hIdx + 1] !== '\n') {
-              delim += input[hIdx + 1];
-              hIdx += 2;
+            if (dq === '"' && input[hIdx] === '\\' && hIdx + 1 < len) {
+              const nextCh = input[hIdx + 1];
+              if (nextCh === '\n') {
+                hIdx += 2;
+                continue;
+              }
+              if (nextCh === '$' || nextCh === '`' || nextCh === '"' || nextCh === '\\') {
+                delim += nextCh;
+                hIdx += 2;
+                continue;
+              }
+              delim += '\\';
+              hIdx += 1;
               continue;
             }
             if (input[hIdx] === dq) {
@@ -4384,6 +4394,19 @@ export function createGroundedSessionEngine({
   for (const [colName, colDef] of eventMigrationColumnSpecs) {
     ensureColumnExists('grounded_events', colName, colDef);
   }
+  const legacyEmptySessions = db.query(
+    "SELECT session_id FROM grounded_sessions WHERE session_generation IS NULL OR session_generation = ''"
+  );
+  if (Array.isArray(legacyEmptySessions)) {
+    for (const row of legacyEmptySessions) {
+      if (row?.session_id) {
+        db.run(
+          "UPDATE grounded_sessions SET session_generation = ? WHERE session_id = ? AND (session_generation IS NULL OR session_generation = '')",
+          [crypto.randomUUID(), row.session_id]
+        );
+      }
+    }
+  }
 
   const policyFloor = createFrozenPolicyFloor({
     protectedPaths,
@@ -4643,8 +4666,7 @@ export function createGroundedSessionEngine({
                    AND issues_json NOT LIKE '%RECONCILIATION_INCONCLUSIVE%'
                    AND intercept_mutation_rev >= ?
                    AND (
-                     outcome_seq > 0
-                     OR created_at_ms > ?
+                     created_at_ms > ?
                      OR (created_at_ms = ? AND rowid > ?)
                    )
                  ORDER BY outcome_seq ASC, created_at_ms ASC, rowid ASC`,
@@ -5146,11 +5168,10 @@ export function createGroundedSessionEngine({
       && typeof internalPrecomputedPrism === 'object'
       && internalPrecomputedPrism.token === kInternalPrismToken
       && typeof internalPrecomputedPrism.sessionGeneration === 'string'
-      && internalPrecomputedPrism.sessionGeneration.length > 0
         ? internalPrecomputedPrism.sessionGeneration
         : null;
     const expectedGeneration =
-      typeof _expectedGeneration === 'string' && _expectedGeneration.length > 0
+      typeof _expectedGeneration === 'string'
         ? _expectedGeneration
         : prismExpectedGeneration;
     const capturedGeneration = String(sessionRow.session_generation ?? '');
@@ -5889,7 +5910,10 @@ export function createGroundedSessionEngine({
     const commandText = extractCommandTextFromArgs(effectiveArgs);
 
     const respondWithSpinLoopBlock = (priorSpinRow) => {
-      const fallbackMemoPreview = String(tracker.checkReadMemo(callSignature)?.entry?.preview ?? '');
+      const fallbackMemoPreview =
+        priorSpinRow.status === 'MEMOIZED' || priorSpinRow.status === 'COMMITTED'
+          ? String(tracker.checkReadMemo(callSignature)?.entry?.preview ?? '')
+          : '';
       const cachedPreview =
         priorSpinRow.status === 'MEMOIZED' && fallbackMemoPreview
           ? fallbackMemoPreview
@@ -6236,8 +6260,10 @@ export function createGroundedSessionEngine({
           }
         );
       }
+    }
 
-      // Check 3.25: Ambiguous UNKNOWN_COMMIT Write Reconciliation Gate (per-event; never released by unrelated writes or duplicate FAILED attempts)
+    // Check 3.25: Ambiguous UNKNOWN_COMMIT Write Reconciliation Gate (independent of duplicate-write exemptions; per-event)
+    if (isMutating) {
       const unknownCommitRow = findUnresolvedUnknownCommit(storedDriftState);
       if (unknownCommitRow) {
         const detail = `Prior mutating call "${cleanToolName}" ended in UNKNOWN_COMMIT (timeout or lost response). Execute a read-only reconciliation check first to verify whether the remote mutation already landed before retrying.`;
@@ -6438,10 +6464,34 @@ export function createGroundedSessionEngine({
           let genMismatch = false;
           let staleDigestInvalidated = false;
           let evolvedHold = null;
+          let concurrentTurn0TerminalRefusal = null;
           db.transaction(() => {
             const merged = applyInterceptDriftDeltaInTxn();
             if (merged?.generationMismatch) {
               genMismatch = true;
+              return;
+            }
+            const freshDriftForTurn0 = safeParseJsonObject(
+              merged?.nextDriftJson ?? merged?.freshSessionRow?.drift_state_json
+            );
+            const freshTurn0TerminalDefect = findTerminalToolDefect(freshDriftForTurn0, cleanToolName);
+            if (freshTurn0TerminalDefect) {
+              const { reasonCode, refusalPrompt } = formatTerminalRefusal(freshTurn0TerminalDefect);
+              concurrentTurn0TerminalRefusal = { defect: freshTurn0TerminalDefect, reasonCode, refusalPrompt };
+              db.run(
+                `UPDATE grounded_sessions
+                 SET spin_loops_blocked = spin_loops_blocked + 1,
+                     drift_state_json = COALESCE(?, drift_state_json),
+                     updated_at_ms = ?
+                 WHERE session_id = ? AND session_generation = ?`,
+                [merged?.nextDriftJson ?? null, now, sessionId, capturedGeneration]
+              );
+              insertEvent({
+                decision: 'BLOCK',
+                status: 'BLOCKED',
+                issues: [{ code: reasonCode, message: refusalPrompt }],
+                interceptMutationRev: merged?.mutationRev ?? 0
+              });
               return;
             }
             if (merged?.heldByEvolvedRule) {
@@ -6471,6 +6521,13 @@ export function createGroundedSessionEngine({
             });
           });
           if (genMismatch) return makeGenerationConflictEnvelope();
+          if (concurrentTurn0TerminalRefusal) {
+            return makeTerminalRefusalEnvelope(
+              concurrentTurn0TerminalRefusal.defect,
+              concurrentTurn0TerminalRefusal.reasonCode,
+              concurrentTurn0TerminalRefusal.refusalPrompt
+            );
+          }
           if (evolvedHold) return makeEvolvedRuleHoldEnvelope(evolvedHold);
           if (staleDigestInvalidated) {
             trackers.delete(sessionId);
@@ -6674,7 +6731,7 @@ export function createGroundedSessionEngine({
         concurrentEvolvedRuleHold = commitEvolvedRuleHoldInTxn(merged);
         return;
       }
-      if (isMutating && !exemptDuplicateWrite) {
+      if (isMutating) {
         const freshUcRowTxn = findUnresolvedUnknownCommit(freshDriftForAdmission);
         if (freshUcRowTxn) {
           const detail = `Prior mutating call "${cleanToolName}" ended in UNKNOWN_COMMIT (timeout or lost response). Execute a read-only reconciliation check first to verify whether the remote mutation already landed before retrying.`;
@@ -6696,43 +6753,45 @@ export function createGroundedSessionEngine({
           });
           return;
         }
-        const lastDiffRowTxn = db.queryOne(
-          `SELECT MAX(rowid) AS max_rowid
-           FROM grounded_events
-           WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1) AND call_signature != ?`,
-          [sessionId, callSignature]
-        );
-        const afterRowIdTxn = Number(lastDiffRowTxn?.max_rowid ?? 0);
-        const inflightCountRow = db.queryOne(
-          `SELECT COUNT(*) AS cnt
-           FROM grounded_events
-           WHERE session_id = ? AND call_signature = ?
-             AND (
-               status = 'PENDING'
-               OR ((status = 'COMMITTED' OR (is_mutating = 1 AND execution_confirmed = 1)) AND rowid > ?)
-             )`,
-          [sessionId, callSignature, afterRowIdTxn]
-        );
-        const inflightCount = Number(inflightCountRow?.cnt ?? 0);
-        const maxDupWritesTxn = Number(freshRowForDup.max_duplicate_writes ?? 1);
-        if (inflightCount >= maxDupWritesTxn) {
-          const detail = `Identical mutating tool call already committed or pending ${inflightCount} time(s) (max_duplicate_writes=${maxDupWritesTxn}).`;
-          concurrentDupWriteBlocked = detail;
-          db.run(
-            `UPDATE grounded_sessions
-             SET duplicate_writes_blocked = duplicate_writes_blocked + 1,
-                 drift_state_json = COALESCE(?, drift_state_json),
-                 updated_at_ms = ?
-             WHERE session_id = ? AND session_generation = ?`,
-            [merged?.nextDriftJson ?? null, now, sessionId, capturedGeneration]
+        if (!exemptDuplicateWrite) {
+          const lastDiffRowTxn = db.queryOne(
+            `SELECT MAX(rowid) AS max_rowid
+             FROM grounded_events
+             WHERE session_id = ? AND is_mutating = 1 AND (status = 'COMMITTED' OR execution_confirmed = 1) AND call_signature != ?`,
+            [sessionId, callSignature]
           );
-          insertEvent({
-            decision: 'BLOCK',
-            status: 'BLOCKED',
-            issues: [{ code: 'BLOCK_DUPLICATE_WRITE', message: detail }],
-            interceptMutationRev: merged?.mutationRev ?? 0
-          });
-          return;
+          const afterRowIdTxn = Number(lastDiffRowTxn?.max_rowid ?? 0);
+          const inflightCountRow = db.queryOne(
+            `SELECT COUNT(*) AS cnt
+             FROM grounded_events
+             WHERE session_id = ? AND call_signature = ?
+               AND (
+                 status = 'PENDING'
+                 OR ((status = 'COMMITTED' OR (is_mutating = 1 AND execution_confirmed = 1)) AND rowid > ?)
+               )`,
+            [sessionId, callSignature, afterRowIdTxn]
+          );
+          const inflightCount = Number(inflightCountRow?.cnt ?? 0);
+          const maxDupWritesTxn = Number(freshRowForDup.max_duplicate_writes ?? 1);
+          if (inflightCount >= maxDupWritesTxn) {
+            const detail = `Identical mutating tool call already committed or pending ${inflightCount} time(s) (max_duplicate_writes=${maxDupWritesTxn}).`;
+            concurrentDupWriteBlocked = detail;
+            db.run(
+              `UPDATE grounded_sessions
+               SET duplicate_writes_blocked = duplicate_writes_blocked + 1,
+                   drift_state_json = COALESCE(?, drift_state_json),
+                   updated_at_ms = ?
+               WHERE session_id = ? AND session_generation = ?`,
+              [merged?.nextDriftJson ?? null, now, sessionId, capturedGeneration]
+            );
+            insertEvent({
+              decision: 'BLOCK',
+              status: 'BLOCKED',
+              issues: [{ code: 'BLOCK_DUPLICATE_WRITE', message: detail }],
+              interceptMutationRev: merged?.mutationRev ?? 0
+            });
+            return;
+          }
         }
       }
       const pendingIssues = [];
@@ -6756,15 +6815,22 @@ export function createGroundedSessionEngine({
             allowed_target_ids: []
           });
         } else if (explicitReconcileSigAtIntercept) {
-          const matched = ucCandidates.find(
+          const matchedRows = ucCandidates.filter(
             (r) => String(r.call_signature ?? '') === explicitReconcileSigAtIntercept
           );
-          if (matched) {
-            const matchedId = String(matched.event_id);
+          if (matchedRows.length === 1) {
+            const matchedId = String(matchedRows[0].event_id);
             pendingIssues.push({
               code: 'RECONCILIATION_BINDING',
               target_event_id: matchedId,
               allowed_target_ids: [matchedId]
+            });
+          } else if (matchedRows.length > 1) {
+            // Ambiguous signature matches multiple unresolved writes: block fallback binding.
+            pendingIssues.push({
+              code: 'RECONCILIATION_BINDING',
+              allowed_target_ids: [],
+              binding_ambiguous: true
             });
           } else {
             // Explicitly named signature did not match any unresolved write: block all fallback binding.
@@ -6916,7 +6982,7 @@ export function createGroundedSessionEngine({
     );
 
     if (!enableAuthDriftGuard || !prismGuardEnabled) {
-      return interceptToolCall(safeParams);
+      return interceptToolCall(safeParams, null, 0, capturedGeneration);
     }
 
     const enableDartBoundaryGuard =
@@ -7115,7 +7181,10 @@ export function createGroundedSessionEngine({
     const preTxnSessionRow = loadSessionRow(sessionId);
     const preTxnExpectedGeneration =
       explicitSessionGeneration
-      || (preTxnSessionRow ? String(preTxnSessionRow.session_generation ?? '') : '');
+        ? explicitSessionGeneration
+        : preTxnSessionRow
+          ? String(preTxnSessionRow.session_generation ?? '')
+          : null;
 
     let outcomeErrorEnvelope = null;
     let outcomeResult = null;
@@ -7134,7 +7203,7 @@ export function createGroundedSessionEngine({
       }
 
       const capturedGeneration = String(sessionRow.session_generation ?? '');
-      if (preTxnExpectedGeneration && capturedGeneration !== preTxnExpectedGeneration) {
+      if (preTxnExpectedGeneration !== null && capturedGeneration !== preTxnExpectedGeneration) {
         outcomeErrorEnvelope = errorEnvelope(
           'CONFLICT',
           'Session was restarted before recording tool outcome',
@@ -7500,6 +7569,7 @@ export function createGroundedSessionEngine({
       let latest_verification_passed = Number(sessionRow.latest_verification_passed ?? 1);
       let inlineVerificationCredited = false;
       let verificationSucceededFresh = false;
+      let explicitFreshVerificationPassed = false;
       let staleVerificationIgnored = false;
 
       if (timedOut) {
@@ -7635,7 +7705,7 @@ export function createGroundedSessionEngine({
             const boundMatch = sigCandidates.find((r) => String(r.event_id) === boundTargetId);
             return boundMatch || null;
           }
-          return sigCandidates.length > 0 ? sigCandidates[0] : null;
+          return sigCandidates.length === 1 ? sigCandidates[0] : null;
         }
         if (interceptReconcileBinding?.requires_explicit_target === true) {
           return null;
@@ -7824,6 +7894,7 @@ export function createGroundedSessionEngine({
         } else {
           latest_verification_passed = 1;
           verificationSucceededFresh = true;
+          explicitFreshVerificationPassed = true;
           if (clearPendingDiffs !== false) {
             pending_diffs_count = 0;
           }
@@ -8006,7 +8077,7 @@ export function createGroundedSessionEngine({
           if (baselineChanged || clearedAnyDrift) {
             // Advance verification/memo revision so pre-reground verifiers and memos cannot satisfy the new baseline.
             nextMutationRev += 1;
-            if (!verificationSucceededFresh) {
+            if (!explicitFreshVerificationPassed) {
               latest_verification_passed = 0;
             }
           }
@@ -8040,7 +8111,7 @@ export function createGroundedSessionEngine({
         }
       }
 
-      if (verificationSucceededFresh) {
+      if (explicitFreshVerificationPassed) {
         const unresolved = Array.isArray(nextDriftState.unresolvedSourceDrift)
           ? nextDriftState.unresolvedSourceDrift
           : [];
@@ -8180,9 +8251,40 @@ export function createGroundedSessionEngine({
         }
         if (effectiveOk) {
           if (Number(eventRow.is_mutating) === 0) {
-            // Do not repopulate readMemo from late pre-mutation reads or INCONCLUSIVE reconciliation reads.
+            // Do not repopulate readMemo from late pre-mutation reads (including legacy pre-migration reads) or INCONCLUSIVE reconciliation reads.
             const readStillCurrent = eventInterceptMutRev === nextMutationRev;
-            if (readStillCurrent && effectiveReconciledOutcome !== 'INCONCLUSIVE') {
+            let crossedLegacyMutation = false;
+            if (readStillCurrent && eventInterceptMutRev === 0) {
+              const eventCreatedMs = Number(eventRow.created_at_ms ?? 0);
+              const eventRid = Number(eventRow._rid ?? 0);
+              const laterLegacyMut = db.queryOne(
+                `SELECT 1 AS hit
+                 FROM grounded_events
+                 WHERE session_id = ?
+                   AND is_mutating = 1
+                   AND (status IN ('COMMITTED', 'UNKNOWN_COMMIT') OR execution_confirmed = 1)
+                   AND (created_at_ms > ? OR (created_at_ms = ? AND rowid > ?))
+                 LIMIT 1`,
+                [sessionId, eventCreatedMs, eventCreatedMs, eventRid]
+              );
+              const persistedConfirmedMut =
+                nextDriftState.lastConfirmedMutation
+                && typeof nextDriftState.lastConfirmedMutation === 'object'
+                  ? nextDriftState.lastConfirmedMutation
+                  : null;
+              const persistedIsLater = Boolean(
+                persistedConfirmedMut
+                && (
+                  Number(persistedConfirmedMut.created_at_ms ?? 0) > eventCreatedMs
+                  || (
+                    Number(persistedConfirmedMut.created_at_ms ?? 0) === eventCreatedMs
+                    && Number(persistedConfirmedMut.rid ?? 0) > eventRid
+                  )
+                )
+              );
+              crossedLegacyMutation = Boolean(laterLegacyMut || persistedIsLater);
+            }
+            if (readStillCurrent && !crossedLegacyMutation && effectiveReconciledOutcome !== 'INCONCLUSIVE') {
               tracker.recordReadMemo(eventRow.call_signature, {
                 preview: truncatedPreview,
                 step: Number(eventRow.step || 0)
@@ -8281,22 +8383,25 @@ export function createGroundedSessionEngine({
     };
     if (
       typeof _expectedGeneration === 'string'
-      && _expectedGeneration.length > 0
       && capturedGeneration !== _expectedGeneration
     ) {
       return makeStopGenerationConflict();
     }
-    const buildSnapshotRetryParams = () => {
+    const buildSnapshotRetryParams = ({ dropCurrentDigests = false } = {}) => {
       const nextParams = { ...safeParams };
       delete nextParams.pending_diffs_count;
       delete nextParams.pendingDiffsCount;
       delete nextParams.latest_verification_passed;
       delete nextParams.latestVerificationPassed;
+      if (dropCurrentDigests) {
+        delete nextParams.current_file_digests;
+        delete nextParams.currentFileDigests;
+      }
       return nextParams;
     };
-    const retryVerifyStopWithFreshSnapshot = () => {
+    const retryVerifyStopWithFreshSnapshot = (opts = {}) => {
       if (_retryAttempt < 2) {
-        return verifyStop(buildSnapshotRetryParams(), _retryAttempt + 1, capturedGeneration);
+        return verifyStop(buildSnapshotRetryParams(opts), _retryAttempt + 1, capturedGeneration);
       }
       return makeStopGenerationConflict();
     };
@@ -8512,11 +8617,11 @@ export function createGroundedSessionEngine({
           verifyNudgesDelta: incrementNudgeCount ? 1 : 0,
           setLatestVerificationPassed: 0,
           precondition: (freshDrift, freshRow) => {
-            if (
-              Number(freshRow.mutation_rev ?? 0) !== capturedMutationRev
-              || String(freshRow.file_digests_json ?? '{}') !== capturedFileDigestsJson
-            ) {
-              return { ok: false, reason: 'baseline_changed' };
+            if (String(freshRow.file_digests_json ?? '{}') !== capturedFileDigestsJson) {
+              return { ok: false, reason: 'baseline_digests_changed' };
+            }
+            if (Number(freshRow.mutation_rev ?? 0) !== capturedMutationRev) {
+              return { ok: false, reason: 'mutation_rev_changed' };
             }
             const nextDriftSig = canonicalizeDriftedFiles(detectedDrift.driftedFiles);
             const prevDriftSig = canonicalizeDriftedFiles(freshDrift.unresolvedSourceDrift);
@@ -8531,10 +8636,16 @@ export function createGroundedSessionEngine({
     // Gate 1: Real Unverified Staged Code/Disk Diffs ONLY when pendingDiffsCount > 0 (INV-GH-05)
     if (pendingDiffs > 0 && !verifPassed) {
       // Persist supplied source drift evidence even when pending-diff FORCE_VERIFY takes priority (#14)
+      let expectedLatestVerifDb = capturedLatestVerifDb;
       if (detectedDrift) {
         const driftSave = persistDetectedDrift({ incrementBlockCount: true, incrementNudgeCount: false });
         if (driftSave.genMismatch) return makeStopGenerationConflict();
-        if (driftSave.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+        if (driftSave.preconditionFailed) {
+          return retryVerifyStopWithFreshSnapshot({
+            dropCurrentDigests: driftSave.preconditionResult?.reason === 'baseline_digests_changed'
+          });
+        }
+        expectedLatestVerifDb = 0;
       }
 
       // Atomically check pending mutations, revalidate Gate 1 preconditions, evaluate guard, and update nudges/status.
@@ -8550,7 +8661,7 @@ export function createGroundedSessionEngine({
         }
         if (
           Number(freshRow.pending_diffs_count ?? 0) !== capturedPendingDiffsDb
-          || Number(freshRow.latest_verification_passed ?? 1) !== capturedLatestVerifDb
+          || Number(freshRow.latest_verification_passed ?? 1) !== expectedLatestVerifDb
         ) {
           gate1SnapshotChanged = true;
           return;
@@ -8641,7 +8752,11 @@ export function createGroundedSessionEngine({
     if (detectedDrift) {
       const driftSave = persistDetectedDrift({ incrementBlockCount: true, incrementNudgeCount: true });
       if (driftSave.genMismatch) return makeStopGenerationConflict();
-      if (driftSave.preconditionFailed) return retryVerifyStopWithFreshSnapshot();
+      if (driftSave.preconditionFailed) {
+        return retryVerifyStopWithFreshSnapshot({
+          dropCurrentDigests: driftSave.preconditionResult?.reason === 'baseline_digests_changed'
+        });
+      }
 
       return okEnvelope(
         'krusch_grounded_verify_stop',
@@ -8660,20 +8775,33 @@ export function createGroundedSessionEngine({
     }
 
     if (persistedUnresolvedDrift || persistedReverifyRequired) {
-      const driftedFiles = persistedUnresolvedDrift || [];
-      const prompt = driftedFiles.length > 0
-        ? `Unresolved upstream source drift requires re-grounding (${driftedFiles.map((f) => f?.path ?? f).join(', ')}) and fresh verification before completing.`
-        : 'Source baseline was re-grounded after upstream drift; run fresh verification before completing.';
+      let driftedFiles = persistedUnresolvedDrift || [];
+      let prompt = '';
       const res = mergeStopDriftInTxn(
         (freshDrift) => {
           freshDrift.staleGroundingBlocks = normalizeNonNegativeInt(freshDrift.staleGroundingBlocks, 0) + 1;
+          driftedFiles =
+            Array.isArray(freshDrift.unresolvedSourceDrift) && freshDrift.unresolvedSourceDrift.length > 0
+              ? freshDrift.unresolvedSourceDrift
+              : [];
+          prompt = driftedFiles.length > 0
+            ? `Unresolved upstream source drift requires re-grounding (${driftedFiles.map((f) => f?.path ?? f).join(', ')}) and fresh verification before completing.`
+            : 'Source baseline was re-grounded after upstream drift; run fresh verification before completing.';
         },
         {
           verifyNudgesDelta: 1,
           setLatestVerificationPassed: 0,
-          precondition: (freshDrift) =>
-            (Array.isArray(freshDrift.unresolvedSourceDrift) && freshDrift.unresolvedSourceDrift.length > 0)
-            || freshDrift.sourceReverificationRequired === true
+          precondition: (freshDrift) => {
+            const freshDriftSig = JSON.stringify({
+              unresolved: Array.isArray(freshDrift.unresolvedSourceDrift) ? freshDrift.unresolvedSourceDrift : [],
+              reverify: freshDrift.sourceReverificationRequired === true
+            });
+            if (freshDriftSig !== capturedDriftSig) {
+              return false;
+            }
+            return (Array.isArray(freshDrift.unresolvedSourceDrift) && freshDrift.unresolvedSourceDrift.length > 0)
+              || freshDrift.sourceReverificationRequired === true;
+          }
         }
       );
       if (res.genMismatch) return makeStopGenerationConflict();
@@ -8804,6 +8932,15 @@ export function createGroundedSessionEngine({
                 || `Your last "${pendingContractDefect.toolName || 'tool'}" output failed deterministic schema/unit/citation verification. Re-run with corrected arguments or explicitly abstain.`
             );
 
+        const matchesSnapshottedDefect = (freshDefect) => {
+          if (!freshDefect) return false;
+          return (
+            makeOutputDefectKey(freshDefect.toolName || '', freshDefect.contractId)
+              === makeOutputDefectKey(pendingContractDefect.toolName || '', pendingContractDefect.contractId)
+            && freshDefect.status === pendingContractDefect.status
+            && Boolean(freshDefect.capExceeded) === Boolean(pendingContractDefect.capExceeded)
+          );
+        };
         const contractNudgeBudget = Math.max(1, maxDefectRetries);
         if (contractDefectNudges < contractNudgeBudget) {
           const res = mergeStopDriftInTxn(
@@ -8819,7 +8956,7 @@ export function createGroundedSessionEngine({
                   && typeof freshDrift.pendingUnresolvedOutputDefect === 'object'
                     ? freshDrift.pendingUnresolvedOutputDefect
                     : null;
-                if (!freshDefect) return false;
+                if (!matchesSnapshottedDefect(freshDefect)) return false;
                 return normalizeNonNegativeInt(freshDrift.contractDefectNudges, 0) < contractNudgeBudget;
               }
             }
@@ -8854,7 +8991,7 @@ export function createGroundedSessionEngine({
               && typeof freshDrift.pendingUnresolvedOutputDefect === 'object'
                 ? freshDrift.pendingUnresolvedOutputDefect
                 : null;
-            if (!freshDefect) return false;
+            if (!matchesSnapshottedDefect(freshDefect)) return false;
             return normalizeNonNegativeInt(freshDrift.contractDefectNudges, 0) >= contractNudgeBudget;
           }
         });
@@ -9155,8 +9292,11 @@ export function createGroundedSessionEngine({
           completionSnapshotChanged = true;
           return;
         }
+        if (freshStopRow.status === 'COMPLETED') {
+          return;
+        }
         const nextDriftClean = safeParseJsonObject(freshStopRow.drift_state_json);
-        if (!pendingContractDefect.refusalRecorded && freshStopRow.status !== 'COMPLETED') {
+        if (!pendingContractDefect.refusalRecorded) {
           nextDriftClean.refusalOutcomes =
             normalizeNonNegativeInt(nextDriftClean.refusalOutcomes, 0) + 1;
         }

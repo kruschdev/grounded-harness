@@ -738,7 +738,8 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     commandRegex:
       '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?!(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)|python3?\\s+-m\\s+(?:pytest|unittest)|node\\s+--test|npm\\s+(?:run\\s+)?test)\\b[^\\n;|&]*\\s(?:--version|--help|--collect-only|--co|-V|-h)(?:\\s|[;|&]|$))(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test(?=\\s|$)|npm\\s+(?:run\\s+)?test(?=\\s|$)|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
-      '(?:\\b(?:writeFile|appendFile|unlink|rm|rename|copyFile)(?:Sync)?\\s*\\(|shutil\\.|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*(?:\\s-i\\b|--in-place\\b)|\\bperl\\s+-[pi]|[;&|\\n]\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\n;&|<>]+[\'"](?=$|[\\s&;|\\n#])|[\\w./-]+(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*\\s*(?:$|[&;|\\n#])))',
+      '(?:\\b(?:writeFile|appendFile|unlink|rm|rename|copyFile)(?:Sync)?\\s*\\(|shutil\\.|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*(?:\\s-i\\b|--in-place\\b)|\\bperl\\s+-[pi]|[;&|\\n]\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b)',
+    excludeShellRedirects: true,
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
       'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
@@ -803,6 +804,149 @@ export function compileSafeRuleRegex(pattern, flags = 'i') {
   return { ok: true, regex, error: null };
 }
 
+function hasShellFileRedirect(command) {
+  const src = String(command ?? '');
+  const n = src.length;
+  let i = 0;
+  let atLineStart = true;
+
+  const readRedirectTarget = (startIdx) => {
+    let p = startIdx;
+    while (p < n && (src[p] === ' ' || src[p] === '\t')) p += 1;
+    if (p >= n) return { target: '', end: p };
+    let target = '';
+    while (p < n) {
+      const c = src[p];
+      if (
+        c === ' ' || c === '\t' || c === '\r' || c === '\n'
+        || c === ';' || c === '&' || c === '|' || c === '<'
+        || c === '>' || c === '(' || c === ')'
+      ) {
+        break;
+      }
+      if (c === "'") {
+        p += 1;
+        while (p < n && src[p] !== "'") {
+          target += src[p];
+          p += 1;
+        }
+        if (p < n) p += 1;
+        continue;
+      }
+      if (c === '"') {
+        p += 1;
+        while (p < n) {
+          if (src[p] === '\\' && p + 1 < n) {
+            const next = src[p + 1];
+            if (next === '"' || next === '\\' || next === '$' || next === '`') {
+              target += next;
+              p += 2;
+              continue;
+            }
+          }
+          if (src[p] === '"') {
+            p += 1;
+            break;
+          }
+          target += src[p];
+          p += 1;
+        }
+        continue;
+      }
+      if (c === '\\' && p + 1 < n) {
+        target += src[p + 1];
+        p += 2;
+        continue;
+      }
+      target += c;
+      p += 1;
+    }
+    return { target, end: p };
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === "'") {
+      i += 1;
+      while (i < n && src[i] !== "'") i += 1;
+      if (i < n) i += 1;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) {
+      i += 2;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '#' && (atLineStart || /\s/.test(src[i - 1] || ''))) {
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      i += 1;
+      atLineStart = true;
+      continue;
+    }
+    if (ch === '&' && src[i + 1] === '>') {
+      let p = i + 2;
+      if (src[p] === '>') p += 1;
+      const { target, end } = readRedirectTarget(p);
+      if (target && target !== '/dev/null') return true;
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '>') {
+      let p = i + 1;
+      let isDup = false;
+      if (src[p] === '>' || src[p] === '|') {
+        p += 1;
+      } else if (src[p] === '&') {
+        isDup = true;
+        p += 1;
+      }
+      const { target, end } = readRedirectTarget(p);
+      if (target) {
+        if (isDup && (/^\d+$/.test(target) || target === '-')) {
+          i = end;
+          atLineStart = false;
+          continue;
+        }
+        if (target !== '/dev/null') return true;
+      }
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    atLineStart = ch === ' ' || ch === '\t' || ch === '\r';
+    i += 1;
+  }
+  return false;
+}
+
+function wrapExcludeMatcher(regex, excludeShellRedirects = false) {
+  if (!excludeShellRedirects) return regex;
+  return {
+    test: (cmd) => (regex ? regex.test(cmd) : false) || hasShellFileRedirect(cmd)
+  };
+}
+
 /**
  * Compile an array of rule definitions into executable rule descriptors, skipping invalid entries.
  *
@@ -832,6 +976,8 @@ export function compileExecutableRules(rules = []) {
       if (!exCheck.ok) continue;
       excludeRe = exCheck.regex;
     }
+    const excludeShellRedirects = rawRule.excludeShellRedirects === true;
+    excludeRe = wrapExcludeMatcher(excludeRe, excludeShellRedirects);
 
     compiled.push({
       id: String(rawRule.id || `GH-SYN-${compiled.length + 1}`),
@@ -839,6 +985,7 @@ export function compileExecutableRules(rules = []) {
       toolRe: toolCheck.regex,
       commandRe: cmdCheck.regex,
       excludeRe,
+      ...(excludeShellRedirects ? { excludeShellRedirects: true } : {}),
       minConsecutiveMatches: clampBoundedPositiveInt(rawRule.minConsecutiveMatches ?? 1, 1),
       correctivePrompt: String(
         rawRule.correctivePrompt
@@ -1356,8 +1503,9 @@ export function verifyCandidateRulesOnTraces(
     const cmdFlags = typeof raw.commandFlags === 'string' ? raw.commandFlags : 'i';
     const commandRegex = String(raw.commandRegex || '').trim();
     const excludePattern = String(raw.excludeRegex || '').trim();
+    const excludeShellRedirects = raw.excludeShellRedirects === true;
     const minConsecutive = clampBoundedPositiveInt(raw.minConsecutiveMatches ?? 1, 1);
-    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${cmdFlags}::${excludePattern}::${minConsecutive}`;
+    const dedupKey = `${action}::${toolPattern}::${commandRegex}::${cmdFlags}::${excludePattern}::${excludeShellRedirects ? 1 : 0}::${minConsecutive}`;
     if (seenSignatures.has(dedupKey)) {
       continue;
     }
@@ -1395,9 +1543,10 @@ export function verifyCandidateRulesOnTraces(
       }
     }
 
+    const excludeMatcher = wrapExcludeMatcher(excludeComp.regex, excludeShellRedirects);
     const matchesCommand = (cmd) => {
       if (!cmdComp.regex.test(cmd)) return false;
-      if (excludeComp.regex && excludeComp.regex.test(cmd)) return false;
+      if (excludeMatcher && excludeMatcher.test(cmd)) return false;
       return true;
     };
 
@@ -1531,6 +1680,7 @@ export function verifyCandidateRulesOnTraces(
       ...(typeof raw.commandFlags === 'string' ? { commandFlags: cmdFlags } : {}),
       commandRegex,
       ...(excludePattern ? { excludeRegex: excludePattern } : {}),
+      ...(excludeShellRedirects ? { excludeShellRedirects: true } : {}),
       minConsecutiveMatches: minConsecutive,
       ...(raw.correctivePrompt ? { correctivePrompt: String(raw.correctivePrompt) } : {}),
       targetFailureMode: targetMode || 'GENERAL',
@@ -1618,6 +1768,7 @@ export function pruneUnusedEvolvedRules(
       });
       continue;
     }
+    const excludeMatcher = wrapExcludeMatcher(excludeComp.regex, rule.excludeShellRedirects === true);
 
     let trailingIdleWindows = 0;
     for (let w = windows.length - 1; w >= 0; w -= 1) {
@@ -1635,7 +1786,7 @@ export function pruneUnusedEvolvedRules(
         return (
           toolComp.regex.test(toolName) &&
           cmdComp.regex.test(cmdText) &&
-          !(excludeComp.regex && excludeComp.regex.test(cmdText))
+          !(excludeMatcher && excludeMatcher.test(cmdText))
         );
       });
       if (matchedInWindow) {

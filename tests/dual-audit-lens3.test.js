@@ -1365,3 +1365,145 @@ describe('Dual Audit Round 3 — Lens 3 P0/P1 regressions', () => {
     }
   });
 });
+
+describe('Dual Audit Round 4 — Lens 3 P1 regressions', () => {
+  test('R4-1 (P1): explicit MCP tool schemas establish known server identities without granting server-wide access', () => {
+    // Same batch, order A: explicit tuple before qualified-only entry
+    const sameBatchExplicitFirst = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s1', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s1',
+          signature: 'sig_2',
+          result: [
+            { type: 'mcp_server_tool', server_name: 'travel', name: 'east:hotels' },
+            { type: 'mcp_server_tool', name: 'travel:east:lookup' }
+          ]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(sameBatchExplicitFirst.valid, false);
+    assert.equal(sameBatchExplicitFirst.defects.length, 1);
+    assert.equal(sameBatchExplicitFirst.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(sameBatchExplicitFirst.defects[0].toolName, 'travel:east:lookup');
+    assert.ok(!sameBatchExplicitFirst.loadedToolNames.includes('travel'));
+    assert.ok(sameBatchExplicitFirst.loadedToolNames.includes('travel:east:hotels'));
+
+    // Same batch, order B: qualified-only entry before explicit tuple
+    const sameBatchQualifiedFirst = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s2', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s2',
+          signature: 'sig_2',
+          result: [
+            { type: 'mcp_server_tool', name: 'travel:east:lookup' },
+            { type: 'mcp_server_tool', server_name: 'travel', name: 'east:hotels' }
+          ]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(sameBatchQualifiedFirst.valid, false);
+    assert.equal(sameBatchQualifiedFirst.defects.length, 1);
+    assert.equal(sameBatchQualifiedFirst.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(sameBatchQualifiedFirst.defects[0].toolName, 'travel:east:lookup');
+    assert.ok(!sameBatchQualifiedFirst.loadedToolNames.includes('travel'));
+
+    // Cross-batch, order A: explicit tuple in earlier batch, qualified-only in later batch
+    const crossBatchExplicitFirst = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s3a', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s3a',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel', name: 'east:hotels' }]
+        },
+        { type: 'tool_search_call', id: 'r4_s3b', signature: 'sig_3' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s3b',
+          signature: 'sig_4',
+          result: [{ type: 'mcp_server_tool', name: 'travel:east:lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(crossBatchExplicitFirst.valid, false);
+    assert.equal(crossBatchExplicitFirst.defects.length, 1);
+    assert.equal(crossBatchExplicitFirst.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(crossBatchExplicitFirst.defects[0].toolName, 'travel:east:lookup');
+
+    // Cross-batch, order B: qualified-only in earlier batch, explicit tuple in later batch, qualified-only replay
+    const crossBatchQualifiedFirst = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s4a', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s4a',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', name: 'travel:east:lookup' }]
+        },
+        { type: 'tool_search_call', id: 'r4_s4b', signature: 'sig_3' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s4b',
+          signature: 'sig_4',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel', name: 'east:hotels' }]
+        },
+        { type: 'mcp_server_tool_call', name: 'travel:east:lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(crossBatchQualifiedFirst.valid, false);
+    assert.equal(crossBatchQualifiedFirst.defects.length, 1);
+    assert.equal(crossBatchQualifiedFirst.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(crossBatchQualifiedFirst.defects[0].toolName, 'travel:east:lookup');
+
+    // Reverse direction: deferredToolNames with explicit tuple schema allows unambiguous qualified replay
+    const qualifiedReplayWithExplicitTuple = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s5', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s5',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel:east', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', name: 'travel:east:lookup' }
+      ],
+      { deferredToolNames: ['travel:east:lookup'] }
+    );
+    assert.equal(qualifiedReplayWithExplicitTuple.valid, true);
+    assert.equal(qualifiedReplayWithExplicitTuple.defects.length, 0);
+    assert.ok(qualifiedReplayWithExplicitTuple.loadedToolNames.includes('travel:east:lookup'));
+    assert.ok(!qualifiedReplayWithExplicitTuple.loadedToolNames.includes('travel:east'));
+
+    // Explicit tuple schema must never grant server-wide access to other tools on the same server
+    const noServerWideGrant = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 'r4_s6', signature: 'sig_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 'r4_s6',
+          signature: 'sig_2',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel:east', name: 'hotels' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel:east', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel:east'] }
+    );
+    assert.equal(noServerWideGrant.valid, false);
+    assert.equal(noServerWideGrant.defects.length, 1);
+    assert.equal(noServerWideGrant.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(noServerWideGrant.defects[0].toolName, 'travel:east:lookup');
+    assert.ok(!noServerWideGrant.loadedToolNames.includes('travel:east'));
+  });
+});

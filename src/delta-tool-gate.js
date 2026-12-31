@@ -548,6 +548,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
   const loadedFunctions = new Set();
   const loadedMcpTools = new Set();
   const loadedMcpServers = new Set();
+  const explicitMcpServerNames = new Set();
   const loadedToolNames = new Set();
   const seenSearchCallIds = new Set();
   const pendingSearchCalls = new Map();
@@ -570,6 +571,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     if (!server && tool && tool.includes(':')) {
       const knownServers = new Set(deferredMcpSet);
       for (const loadedSrv of loadedMcpServers) knownServers.add(loadedSrv);
+      for (const explicitSrv of explicitMcpServerNames) knownServers.add(explicitSrv);
       const matches = [];
       for (const candidate of knownServers) {
         const prefix = `${candidate}:`;
@@ -638,6 +640,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
     }
 
     if (allowMcp && (entryType === 'mcp_server_tool' || entryType === 'mcp_tool' || serverName)) {
+      if (serverName) explicitMcpServerNames.add(serverName);
       const resolved = resolveMcpTuple(serverName, rawName);
       if (!resolved.ambiguous && resolved.serverName && resolved.toolName) {
         loadedMcpTools.add(mcpToolKey(resolved.serverName, resolved.toolName));
@@ -705,8 +708,13 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       }
       const loadedEntries = Array.isArray(step.result) ? step.result : [];
       for (const entry of loadedEntries) {
-        if (entry && typeof entry === 'object' && String(entry.type ?? '').trim().toLowerCase() === 'mcp_server') {
+        if (!entry || typeof entry !== 'object') continue;
+        const entryType = String(entry.type ?? '').trim().toLowerCase();
+        if (entryType === 'mcp_server') {
           recordLoadedSchemaEntry(entry, true);
+        } else {
+          const serverName = String(entry.server_name ?? entry.serverName ?? '').trim();
+          if (serverName) explicitMcpServerNames.add(serverName);
         }
       }
       for (const entry of loadedEntries) {
