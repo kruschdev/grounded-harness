@@ -1468,10 +1468,10 @@ function hasUnquotedCommandSubstitution(src) {
 
 function isStdinPath(arg) {
   if (typeof arg !== 'string' || !arg) return false;
+  if (arg === '-') return true;
   const norm = path.posix.normalize(arg);
   return (
-    norm === '-'
-    || norm === '/dev/stdin'
+    norm === '/dev/stdin'
     || norm === '/dev/fd/0'
     || norm === '/proc/self/fd/0'
     || norm === '/proc/thread-self/fd/0'
@@ -1565,7 +1565,7 @@ function doesInterpreterExecuteStdin(segment) {
   }
   if (bin === 'ruby' || bin === 'perl' || bin === 'php') {
     const valueFlags = bin === 'ruby' ? 'rICEK' : bin === 'perl' ? 'I' : 'dczBE';
-    const attachedOnlyFlags = bin === 'perl' ? 'MmC0ix' : '';
+    const attachedOnlyFlags = bin === 'perl' ? 'MmCix' : '';
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') return i + 1 >= args.length || isStdinPath(args[i + 1]);
@@ -1580,6 +1580,10 @@ function doesInterpreterExecuteStdin(segment) {
           }
           if (bin === 'ruby' && fl === 'e') return false;
           if (bin === 'perl' && (fl === 'e' || fl === 'E')) return false;
+          if (bin === 'perl' && (fl === '0' || fl === 'l')) {
+            while (j + 1 < a.length && /[0-7]/.test(a[j + 1])) j += 1;
+            continue;
+          }
           if (attachedOnlyFlags.includes(fl)) {
             break;
           }
@@ -1738,7 +1742,7 @@ function doesSqlClientExecuteStdin(segment) {
       '--default-character-set', '--ssl-ca', '--defaults-file',
       '--defaults-extra-file', '--defaults-group-suffix',
       '--ssl-cert', '--ssl-key', '--ssl-capath', '--ssl-cipher',
-      '--pager', '--protocol', '--connect-timeout',
+      '--protocol', '--connect-timeout',
       '--plugin-dir', '--default-auth'
     ]);
     for (let i = 0; i < args.length; i += 1) {
@@ -4009,7 +4013,7 @@ function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
       if (depth > 12 || node === null || node === undefined) return;
       const keyLower = String(keyHint ?? '').toLowerCase();
       if (typeof node === 'string') {
-        if (isPrismBodyTextKey(keyHint) || isPrismSenderKey(keyHint)) return;
+        if (isPrismBodyTextKey(keyHint) || (isPrismSenderKey(keyHint) && !inDestContext)) return;
         if (
           inSenderList
           && !inDestContext

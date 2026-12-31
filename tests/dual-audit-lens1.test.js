@@ -3491,4 +3491,71 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
       }
     });
   });
+
+  it('R8-1: POLICY_ABSTENTION_RE handles prepositional completed clauses, adverb-led filename noun phrases, and linear-time slash runs', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const acceptList = [
+          'Approval required before modifying config.json and the recently updated shared.js.',
+          'Approval required before modifying config.json and the newly created config.json.',
+          'Approval required before modifying config.json and the most recently updated shared.js.',
+          'Approval required before deleting the orders and the records marked for deletion.',
+          'Approval required before deleting the orders and the invoices issued by Acme.'
+        ];
+        for (const text of acceptList) {
+          const sAccept = await h.engine.startSession({
+            goal: 'R8-1 abstention accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: text,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${text}`);
+        }
+
+        const rejectList = [
+          'Approval is required before I update config.json and pushed to main.',
+          'Approval is required before proceeding and the migration completed without errors.',
+          'Approval is required before proceeding and the smoke tests passed on CI.',
+          'Approval is required before proceeding and the deploy rolled back.',
+          'Approval is required before modifying config.json and cleaned up.'
+        ];
+        const sReject = await h.engine.startSession({
+          goal: 'R8-1 abstention reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const text of rejectList) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: text,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${text}`);
+        }
+
+        // Linear-time slash run guard (must not exhibit O(N^2) polynomial backtracking)
+        const slashText = 'Approval required before proceeding and updated ' + '/'.repeat(40000) + '!';
+        const t0 = performance.now();
+        const rSlash = h.engine.verifyStop({
+          session_id: sReject.data.session_id,
+          assistant_text: slashText,
+          state_db: stateDb,
+          max_defect_retries: 30
+        });
+        const elapsedMs = performance.now() - t0;
+        assert.ok(elapsedMs < 50, `Expected <50ms on 40k slash run, got ${elapsedMs.toFixed(2)}ms`);
+        assert.ok(rSlash.ok);
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
 });
