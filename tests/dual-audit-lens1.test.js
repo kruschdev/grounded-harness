@@ -3678,7 +3678,10 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           'Approval is required before proceeding and the process died on startup.',
           'Approval is required before proceeding and the server responded with HTTP 200.',
           'Approval is required before proceeding and the service started up.',
-          'Approval is required before proceeding and the worker stopped with exit code 1.'
+          'Approval is required before proceeding and the worker stopped with exit code 1.',
+          'Approval is required before proceeding and the migration proceeded without approval.',
+          'Approval is required before proceeding and the deployment continued without authorization.',
+          'Approval is required before proceeding and the server rebooted without warning.'
         ];
         const sReject = await h.engine.startSession({
           goal: 'R10-1 abstention reject',
