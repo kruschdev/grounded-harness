@@ -737,10 +737,8 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       queue.push(id);
     }
 
-    // 2. Expand transitive REQUIRES closure (bounded against cycles)
-    let steps = 0;
-    while (queue.length > 0 && steps < 64) {
-      steps += 1;
+    // 2. Expand transitive REQUIRES closure (bounded against cycles by `seen`)
+    while (queue.length > 0) {
       const current = queue.shift();
       for (const edge of edges) {
         if (edge.relation !== COMPONENT_RELATIONS.REQUIRES || edge.from_id !== current) continue;
@@ -845,6 +843,23 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       }
 
       // Verify all transitive REQUIRES of `id` remain present in activeSet/final candidates
+      // and any tier: requirement matches the active scaleTier.
+      const tierMismatchReq = edges.find(
+        (e) =>
+          e.relation === COMPONENT_RELATIONS.REQUIRES
+          && e.from_id === id
+          && e.to_id.startsWith('tier:')
+          && e.to_id !== tierAnchor
+      );
+      if (tierMismatchReq) {
+        rejected.push({
+          componentId: id,
+          reason: 'REQUIRED_TIER_MISMATCH',
+          detail: tierMismatchReq.rationale || `${id} requires ${tierMismatchReq.to_id} (active: ${tierAnchor})`
+        });
+        continue;
+      }
+
       const missingReq = edges.find(
         (e) =>
           e.relation === COMPONENT_RELATIONS.REQUIRES
@@ -873,6 +888,24 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       const finalSet = new Set(finalIds);
       for (let idx = finalIds.length - 1; idx >= 0; idx -= 1) {
         const id = finalIds[idx];
+        const brokenTierReq = edges.find(
+          (e) =>
+            e.relation === COMPONENT_RELATIONS.REQUIRES
+            && e.from_id === id
+            && e.to_id.startsWith('tier:')
+            && e.to_id !== tierAnchor
+        );
+        if (brokenTierReq) {
+          finalIds.splice(idx, 1);
+          finalSet.delete(id);
+          rejected.push({
+            componentId: id,
+            reason: 'REQUIRED_TIER_MISMATCH',
+            detail: brokenTierReq.rationale || `${id} requires ${brokenTierReq.to_id} (active: ${tierAnchor})`
+          });
+          changed = true;
+          continue;
+        }
         const brokenReq = edges.find(
           (e) =>
             e.relation === COMPONENT_RELATIONS.REQUIRES
@@ -943,14 +976,16 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     };
   }
 
-  function composeConfig({
-    model = '',
-    scaleTier = '',
-    taskTrait = 'coding_default',
-    requestedComponents = null,
-    preferFreehandOnFrontier = true,
-    reuseVerified = true
-  } = {}) {
+  function composeConfig(options = {}) {
+    const {
+      model = '',
+      scaleTier = '',
+      taskTrait = 'coding_default',
+      requestedComponents = null,
+      reuseVerified = true
+    } = options;
+    const hasExplicitPreferFreehand = typeof options.preferFreehandOnFrontier === 'boolean';
+    const preferFreehandOnFrontier = hasExplicitPreferFreehand ? options.preferFreehandOnFrontier : true;
     const resolvedTier =
       typeof scaleTier === 'string' && Object.hasOwn(SCALE_TIERS, scaleTier)
         ? SCALE_TIERS[scaleTier]
@@ -962,11 +997,25 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
       if (existing) {
         const recheck = validateComponentSelection(existing.selectedComponents, resolvedTier);
         const sameSpec =
-          JSON.stringify(recheck.mergedSpec ?? {}) === JSON.stringify(existing.mergedSpec ?? {});
+          canonicalizeJson(recheck.mergedSpec ?? {}) === canonicalizeJson(existing.mergedSpec ?? {});
         const sameMembers =
           recheck.selectedComponents.length === existing.selectedComponents.length &&
           recheck.selectedComponents.every((c, idx) => c === existing.selectedComponents[idx]);
-        if (recheck.rejectedComponents.length === 0 && recheck.selectedComponents.length > 0 && sameSpec && sameMembers) {
+        const presetCompatible =
+          !hasExplicitPreferFreehand
+          || resolvedTier !== SCALE_TIERS.FRONTIER_REASONING
+          || (preferFreehandOnFrontier
+            ? (!recheck.selectedComponents.includes('preset:scaffolded_2pc')
+              && !recheck.selectedComponents.includes('context:sliding_window'))
+            : (!recheck.selectedComponents.includes('preset:freehand_minimal')
+              && !recheck.selectedComponents.includes('context:model_driven')));
+        if (
+          recheck.rejectedComponents.length === 0
+          && recheck.selectedComponents.length > 0
+          && sameSpec
+          && sameMembers
+          && presetCompatible
+        ) {
           return {
             ...existing,
             reusedVerifiedConfig: true,
@@ -991,7 +1040,11 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
           ];
 
     const composed = validateComponentSelection(seedCandidates, resolvedTier);
-    const configId = `${resolvedTier.toLowerCase()}::${cleanTrait}::${composed.selectedComponents.join('+')}`;
+    const configId = JSON.stringify([
+      resolvedTier.toLowerCase(),
+      cleanTrait,
+      [...composed.selectedComponents].sort()
+    ]);
 
     return {
       configId,
@@ -1064,8 +1117,15 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
     const validation = validateComponentSelection(selectedComponents, cleanTier);
     const graphClean =
       validation.rejectedComponents.length === 0 && validation.selectedComponents.length > 0;
+    const specToStore =
+      mergedSpec && typeof mergedSpec === 'object' && !Array.isArray(mergedSpec) && Object.keys(mergedSpec).length > 0
+        ? mergedSpec
+        : validation.mergedSpec;
+    const canonicalNextSpec = canonicalizeJson(specToStore);
+    const specMatchesGraph = canonicalNextSpec === canonicalizeJson(validation.mergedSpec);
     const trialPassed =
       graphClean
+      && specMatchesGraph
       && passedVerifyStop === true
       && isZeroDefectCounter(spinLoopsBlocked)
       && isZeroDefectCounter(duplicateWritesBlocked)
@@ -1092,12 +1152,7 @@ export function createComponentEcosystemRegistry({ db, seedDefaults = true } = {
           `Config "${cleanId}" is already bound to (${prev.scale_tier}, ${prev.task_trait}); cannot rebind to (${cleanTier}, ${cleanTrait}).`
         );
       }
-      const specToStore =
-        mergedSpec && typeof mergedSpec === 'object' && !Array.isArray(mergedSpec) && Object.keys(mergedSpec).length > 0
-          ? mergedSpec
-          : validation.mergedSpec;
       const canonicalNextComponents = canonicalizeJson(validation.selectedComponents);
-      const canonicalNextSpec = canonicalizeJson(specToStore);
       let prevComponentsMatch = false;
       let prevSpecMatch = false;
       if (prev) {

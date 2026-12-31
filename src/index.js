@@ -306,6 +306,9 @@ export function createGroundedHarness({
    */
   async function groundAndStartSession(params = {}) {
     const groundingEnv = await compileTurnZeroGrounding(params);
+    if (!groundingEnv.ok) {
+      return groundingEnv;
+    }
     const gData = groundingEnv.data;
 
     const sessionEnv = await engine.startSession({

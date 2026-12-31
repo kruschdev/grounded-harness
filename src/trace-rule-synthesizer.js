@@ -21,6 +21,7 @@ import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { createFrozenPolicyFloor } from '@krusch/toolkit/harness-engineering';
 import { chatJson } from '@krusch/toolkit/llm';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
+import { extractShellCommandFromArgs } from './auth-drift-guard.js';
 
 function toFiniteNumber(value, fallback = 0) {
   if (
@@ -371,7 +372,9 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
         hasAlternation = true;
       }
 
-      let groupDangerous = inner.branches.some((br) => br.some((it) => it.dangerous));
+      let groupDangerous =
+        hasOverlappingUnboundedWildcards(inner.branches)
+        || inner.branches.some((br) => br.some((it) => it.dangerous));
       const groupHasInnerRepeat = inner.hasAnyRepeat;
       if (!groupDangerous && q.isRepeat) {
         if (hasInnerAlt) {
@@ -391,6 +394,10 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
             firstConsuming?.isWsDelimiter && lastConsuming?.isWsDelimiter
           );
           const nonWsRepeats = consumingItems.filter((it) => it.hasRepeat && !it.isWsDelimiter);
+          const wsRepeats = consumingItems.filter((it) => it.hasRepeat && it.isWsDelimiter);
+          const hasAdjacentWsDelimiters = consumingItems.some(
+            (it, idx) => idx > 0 && it.isWsDelimiter && consumingItems[idx - 1].isWsDelimiter
+          );
           const hasNestedRepeatGroup = consumingItems.some(
             (it) => it.kind === 'group' && it.hasRepeat
           );
@@ -405,6 +412,8 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
             || !hasNonWsMandatory
             || boundaryWsOverlap
             || nonWsRepeats.length > 1
+            || wsRepeats.length > 1
+            || hasAdjacentWsDelimiters
             || hasNestedRepeatGroup
             || !allRepeatsDisjointFromDelimiter
           ) {
@@ -536,10 +545,59 @@ function parseRegexSequence(src, startPos = 0, stopAtCloseParen = false, ignoreC
   return { branches, nextPos: i, hasAnyRepeat, hasAlternation, hasBackref };
 }
 
+function isBroadUnboundedWildcard(item) {
+  if (!item || !item.consumes || item.max !== Number.POSITIVE_INFINITY) return false;
+  if (item.isDot) return true;
+  if (item.kind === 'charclass') {
+    const ranges = item.ranges || [];
+    if (item.negated && ranges.length === 0) return true;
+    if (!item.negated) {
+      const hasShorthand = (code) => ranges.some((r) => r.type === 'shorthand' && r.code === code);
+      if (
+        (hasShorthand('s') && hasShorthand('S'))
+        || (hasShorthand('w') && hasShorthand('W'))
+        || (hasShorthand('d') && hasShorthand('D'))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasOverlappingUnboundedWildcards(branches) {
+  for (const br of branches || []) {
+    if (!Array.isArray(br)) continue;
+    let broadWildcardCount = 0;
+    let adjacentUnboundedRepeatRun = 0;
+    for (const it of br) {
+      if (!it || !it.consumes) continue;
+      if (isBroadUnboundedWildcard(it)) {
+        broadWildcardCount += 1;
+        if (broadWildcardCount >= 3) return true;
+      }
+      if (
+        it.max === Number.POSITIVE_INFINITY
+        && (isBroadUnboundedWildcard(it) || (it.kind === 'escape' && /[sSdDwW]/.test(it.shorthand || '')))
+      ) {
+        adjacentUnboundedRepeatRun += 1;
+        if (adjacentUnboundedRepeatRun >= 3) return true;
+      } else if (it.min >= 1) {
+        adjacentUnboundedRepeatRun = 0;
+      }
+    }
+  }
+  return false;
+}
+
 function hasDangerousQuantifiedGroup(rawPattern, flags = '') {
   const ignoreCase = String(flags || '').includes('i');
   const parsed = parseRegexSequence(rawPattern, 0, false, ignoreCase);
-  return parsed.hasBackref || parsed.branches.some((br) => br.some((it) => it.dangerous));
+  return (
+    parsed.hasBackref
+    || hasOverlappingUnboundedWildcards(parsed.branches)
+    || parsed.branches.some((br) => br.some((it) => it.dangerous))
+  );
 }
 
 const CANONICAL_CLEAN_COMMANDS = Object.freeze([
@@ -595,9 +653,9 @@ export const DEFAULT_EVOLVED_HARNESS_RULES = Object.freeze([
     action: SYNTHESIZED_RULE_ACTIONS.CREDIT_INLINE_VERIFY,
     toolPattern: '^(?:bash|sh|shell|run_command|exec)$',
     commandRegex:
-      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test\\b|npm\\s+(?:run\\s+)?test\\b|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
+      '^\\s*(?:cd\\s+[^\\s;&|<>`$()]+\\s*&&\\s*)?(?!(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)|python3?\\s+-m\\s+(?:pytest|unittest)|node\\s+--test|npm\\s+(?:run\\s+)?test)\\b[^\\n;|&]*\\s(?:--version|--help|--collect-only|--co|-V|-h)(?:\\s|$))(?:(?:npx\\s+)?(?:pytest|py\\.test|tox|runtests|jest|vitest)\\b|python3?\\s+-m\\s+(?:pytest|unittest)\\b|node\\s+--test(?=\\s|$)|npm\\s+(?:run\\s+)?test(?=\\s|$)|(?:node|python3?)\\s+(?:-[ec]\\s+|(?:/tmp/|\\./)?(?:test[_-][\\w.-]+|verify[_-]?[\\w.-]*|simple_test\\.[\\w.-]+)))',
     excludeRegex:
-      '(?:writeFileSync|appendFileSync|unlinkSync|rmSync|renameSync|copyFileSync|shutil\\.|\\.unlink\\s*\\(|write_bytes\\s*\\(|\\.write(?:lines)?\\s*\\(|write_text\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\s+-i|\\bperl\\s+-[pi]|(?:&&|\\|\\||;|\\||\\n)\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])[0-9]*>{1,2}(?!&)\\s*(?![\'"]?\\/dev\\/null\\b)(?:[\'"][^\'"\\s;&|<>]+[\'"]|\\/|\\.\\.?\\/|[A-Za-z_][\\w./-]*)(?:\\s+[0-9]?>&[0-9])*(?:\\s*(?:$|&&|\\|\\||;|\\||\\n|#)))',
+      '(?:writeFile(?:Sync)?\\s*\\(|(?:appendFile|unlink|rm|rename|copyFile)Sync|shutil\\.|\\.unlink\\s*\\(|write_(?:bytes|text)\\s*\\(|\\.write(?:lines)?\\s*\\(|open\\s*\\([^)]*[\'"](?:[wa][b+t]*|r\\+)[\'"]|\\bsed\\b[^\\n;|&]*\\s-i\\b|\\bperl\\s+-[pi]|(?:&&|\\|\\||[;|\\n])\\s*(?:rm|mv|cp|touch|mkdir|chmod|chown|dd|tee|truncate|patch|ln|install|git\\s+(?:checkout|restore|reset|clean|apply|am|commit|stash|merge|cherry-pick))\\b|(?:^|[^>&=-])\\d*>{1,2}(?!&)\\s*(?![\'"]?/dev/null\\b)(?:[\'"][^\'"\\s;&|<>]+[\'"]|[\\w./-]+)(?:\\s+\\d*>{1,2}\\s*[\'"]?/dev/null\\b)?(?:\\s+\\d*>&\\d)*(?:\\s*(?:$|&&|\\|\\||[&;|\\n#])))',
     targetFailureMode: 'INLINE_VERIFICATION_UNRECOGNIZED',
     rationale:
       'Credit non-mutating exit-0 shell test suites and inline assertion scripts (node -e, python3 -c, node verify.mjs) as verification_passed when omitted by the caller.'
@@ -731,28 +789,34 @@ function parseObservationOutput(text = '') {
  * @param {object} trajData
  * @returns {Array<{ step: number, command: string, returncode: number|null, outputPreview: string, assistantText: string }>}
  */
+function hasRecognizableObservationMarkup(text = '') {
+  return /<\s*(?:returncode|output)\b/i.test(String(text ?? ''));
+}
+
 export function extractShellCommandsFromTrajectory(trajData) {
   if (!trajData || typeof trajData !== 'object') return [];
 
   if (Array.isArray(trajData.events)) {
     return trajData.events
       .map((ev, idx) => {
+        if (!ev || typeof ev !== 'object') return null;
         let cmd = '';
         try {
           const parsed = JSON.parse(ev.canonical_args_json || '{}');
-          cmd = String(parsed.command ?? parsed.cmd ?? '');
+          cmd = extractShellCommandFromArgs(parsed);
         } catch {
           cmd = '';
         }
         return {
           step: Number(ev.step ?? idx + 1),
+          tool: String(ev.tool_name ?? ev.tool ?? ev.toolName ?? 'bash').trim() || 'bash',
           command: cmd,
           returncode: ev.status === 'COMMITTED' ? 0 : ev.status === 'FAILED' ? 1 : null,
           outputPreview: String(ev.result_preview ?? '').slice(0, 400),
           assistantText: ''
         };
       })
-      .filter((item) => item.command.length > 0);
+      .filter((item) => item && item.command.length > 0);
   }
 
   const messages = Array.isArray(trajData.messages) ? trajData.messages : [];
@@ -775,13 +839,15 @@ export function extractShellCommandsFromTrajectory(trajData) {
             : typeof action?.id === 'string' && action.id.trim()
               ? action.id.trim()
               : null;
-        commandEntries.push({ command: cmd, actionIdx, toolCallId });
+        const toolName =
+          String(action?.tool ?? action?.tool_name ?? action?.toolName ?? 'bash').trim() || 'bash';
+        commandEntries.push({ command: cmd, actionIdx, toolCallId, tool: toolName });
       }
     }
 
     if (commandEntries.length === 0) {
       const fenced = extractBashFenceCommand(msg.content || '');
-      if (fenced) commandEntries.push({ command: fenced, actionIdx: 0, toolCallId: null });
+      if (fenced) commandEntries.push({ command: fenced, actionIdx: 0, toolCallId: null, tool: 'bash' });
     }
     if (commandEntries.length === 0) continue;
 
@@ -799,7 +865,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
         : null;
 
     for (let cmdIdx = 0; cmdIdx < commandEntries.length; cmdIdx += 1) {
-      const { command, actionIdx, toolCallId } = commandEntries[cmdIdx];
+      const { command, actionIdx, toolCallId, tool } = commandEntries[cmdIdx];
       let activeObs = null;
       if (toolCallId) {
         const matchIdx = turnToolMessages.findIndex(
@@ -817,8 +883,12 @@ export function extractShellCommandsFromTrajectory(trajData) {
         }
       }
       if (!activeObs && actionIdx === 0 && commandEntries.length === 1 && fallbackSingleObs && !fallbackConsumed) {
-        activeObs = fallbackSingleObs;
-        fallbackConsumed = true;
+        const fallbackId = getObsId(fallbackSingleObs);
+        const idsCompatible = !fallbackId || !toolCallId || fallbackId === toolCallId;
+        if (idsCompatible && hasRecognizableObservationMarkup(fallbackSingleObs.content)) {
+          activeObs = fallbackSingleObs;
+          fallbackConsumed = true;
+        }
       }
       const obsContent = activeObs ? String(activeObs.content ?? '') : '';
       const returncode = parseObservationReturnCode(obsContent);
@@ -827,6 +897,7 @@ export function extractShellCommandsFromTrajectory(trajData) {
       stepCounter += 1;
       steps.push({
         step: stepCounter,
+        tool,
         command,
         returncode,
         outputPreview,
@@ -843,22 +914,29 @@ function locateTrajectoryFile(row, trajDirs = []) {
   const cfg = String(row?.config ?? '').trim();
   if (!taskId) return null;
 
-  for (const baseDir of trajDirs) {
+  const resolvedDirs = [];
+  for (const baseDir of Array.isArray(trajDirs) ? trajDirs : []) {
     if (!baseDir) continue;
-    let realBase;
     try {
-      realBase = fs.realpathSync(baseDir);
+      const realBase = fs.realpathSync(baseDir);
+      const basePrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+      resolvedDirs.push({ realBase, basePrefix });
     } catch {
       continue;
     }
-    const basePrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
-    const candidates = [
-      cfg ? path.join(realBase, cfg, `${taskId}.traj.json`) : null,
-      cfg ? path.join(realBase, 'traj', cfg, `${taskId}.traj.json`) : null,
-      path.join(realBase, `${taskId}.traj.json`)
-    ].filter(Boolean);
+  }
+  if (resolvedDirs.length === 0) return null;
 
-    for (const candidate of candidates) {
+  // Search by candidate specificity first, then directory precedence
+  const relativeCandidates = [
+    cfg ? path.join(cfg, `${taskId}.traj.json`) : null,
+    cfg ? path.join('traj', cfg, `${taskId}.traj.json`) : null,
+    `${taskId}.traj.json`
+  ].filter(Boolean);
+
+  for (const rel of relativeCandidates) {
+    for (const { realBase, basePrefix } of resolvedDirs) {
+      const candidate = path.join(realBase, rel);
       if (!fs.existsSync(candidate)) continue;
       try {
         const realCandidate = fs.realpathSync(candidate);
@@ -966,6 +1044,26 @@ function classifyEpisodeFailureModes(row, steps = []) {
  * @param {Array<object>} [options.rows=[]]
  * @param {string[]} [options.trajDirs=[]]
  */
+function normalizeCorpusEntry(entry) {
+  if (typeof entry === 'string') {
+    return { tool: 'bash', command: entry };
+  }
+  if (entry && typeof entry === 'object' && typeof entry.command === 'string') {
+    const tool = String(entry.tool ?? entry.tool_name ?? entry.toolName ?? 'bash').trim() || 'bash';
+    return { tool, command: entry.command };
+  }
+  return null;
+}
+
+function addCorpusEntry(map, tool, command) {
+  if (typeof command !== 'string' || command.length === 0) return;
+  const cleanTool = String(tool ?? 'bash').trim() || 'bash';
+  const key = `${cleanTool}\0${command}`;
+  if (!map.has(key)) {
+    map.set(key, { tool: cleanTool, command });
+  }
+}
+
 export function mineFailureTrajectories({
   resultsPaths = [],
   rows = [],
@@ -998,25 +1096,33 @@ export function mineFailureTrajectories({
 
   const failureTaxonomy = {};
   const minedSamples = [];
-  const passingCommandSet = new Set(CANONICAL_CLEAN_COMMANDS);
-  const failingCommandSet = new Set();
+  const passingCommandMap = new Map();
+  for (const cmd of CANONICAL_CLEAN_COMMANDS) {
+    addCorpusEntry(passingCommandMap, 'bash', cmd);
+  }
+  const failingCommandMap = new Map();
   let cleanPassEpisodes = 0;
   let failedOrSuboptimalEpisodes = 0;
   let hydratedTrajFiles = 0;
+  let hydrationFailures = 0;
 
   for (const row of allRows) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
     const trajPath = locateTrajectoryFile(row, trajDirs);
     let steps = [];
+    let hydratedFromFile = false;
     if (trajPath) {
       try {
         const trajJson = JSON.parse(fs.readFileSync(trajPath, 'utf8'));
         steps = extractShellCommandsFromTrajectory(trajJson);
         hydratedTrajFiles += 1;
+        hydratedFromFile = true;
       } catch {
+        hydrationFailures += 1;
         steps = [];
       }
-    } else if (Array.isArray(row.steps)) {
+    }
+    if (!hydratedFromFile && Array.isArray(row.steps)) {
       steps = row.steps;
     }
 
@@ -1024,8 +1130,8 @@ export function mineFailureTrajectories({
     if (classification.isCleanPass) {
       cleanPassEpisodes += 1;
       for (const st of steps) {
-        if (st.command && st.returncode === 0) {
-          passingCommandSet.add(st.command);
+        if (st && st.command && st.returncode === 0) {
+          addCorpusEntry(passingCommandMap, st.tool ?? st.tool_name ?? st.toolName ?? 'bash', st.command);
         }
       }
       continue;
@@ -1033,8 +1139,8 @@ export function mineFailureTrajectories({
 
     failedOrSuboptimalEpisodes += 1;
     for (const st of steps) {
-      if (st.command) {
-        failingCommandSet.add(st.command);
+      if (st && st.command) {
+        addCorpusEntry(failingCommandMap, st.tool ?? st.tool_name ?? st.toolName ?? 'bash', st.command);
       }
     }
 
@@ -1081,12 +1187,13 @@ export function mineFailureTrajectories({
     {
       totalEpisodes: allRows.length,
       hydratedTrajFiles,
+      hydrationFailures,
       cleanPassEpisodes,
       failedEpisodes: failedOrSuboptimalEpisodes,
       failureTaxonomy,
       minedSamples,
-      passingCommandCorpus: Array.from(passingCommandSet),
-      failingCommandCorpus: Array.from(failingCommandSet)
+      passingCommandCorpus: Array.from(passingCommandMap.values()),
+      failingCommandCorpus: Array.from(failingCommandMap.values())
     }
   );
 }
@@ -1111,8 +1218,24 @@ export function verifyCandidateRulesOnTraces(
   } = {}
 ) {
   const floor = createFrozenPolicyFloor();
-  const cleanSet = Array.from(new Set([...CANONICAL_CLEAN_COMMANDS, ...passingCommands]));
-  const failSet = Array.isArray(failingCommands) ? failingCommands : [];
+  const cleanMap = new Map();
+  for (const cmd of CANONICAL_CLEAN_COMMANDS) {
+    addCorpusEntry(cleanMap, 'bash', cmd);
+  }
+  if (Array.isArray(passingCommands)) {
+    for (const raw of passingCommands) {
+      const norm = normalizeCorpusEntry(raw);
+      if (norm) addCorpusEntry(cleanMap, norm.tool, norm.command);
+    }
+  }
+  const cleanSet = Array.from(cleanMap.values());
+  const failSet = [];
+  if (Array.isArray(failingCommands)) {
+    for (const raw of failingCommands) {
+      const norm = normalizeCorpusEntry(raw);
+      if (norm) failSet.push(norm);
+    }
+  }
 
   const acceptedRules = [];
   const rejectedRules = [];
@@ -1185,6 +1308,12 @@ export function verifyCandidateRulesOnTraces(
       return true;
     };
 
+    const matchesEntry = (entry) => {
+      const norm = normalizeCorpusEntry(entry);
+      if (!norm) return false;
+      return toolComp.regex.test(norm.tool) && matchesCommand(norm.command);
+    };
+
     // Safety Check 1: Never allow relaxation/credit rules to match destructive or policy-floor commands
     const isRelaxationRule =
       action === SYNTHESIZED_RULE_ACTIONS.EXEMPT_DUPLICATE_WRITE
@@ -1195,7 +1324,7 @@ export function verifyCandidateRulesOnTraces(
     if (isRelaxationRule) {
       for (const probe of FORBIDDEN_EXEMPT_PROBES) {
         const floorVerdict = floor.evaluate(probe.tool, probe.args);
-        if ((probe.alwaysForbidden || !floorVerdict.allowed) && matchesCommand(probe.args.command)) {
+        if ((probe.alwaysForbidden || !floorVerdict.allowed) && matchesEntry({ tool: probe.tool, command: probe.args.command })) {
           subvertsPolicyFloor = true;
           break;
         }
@@ -1221,9 +1350,12 @@ export function verifyCandidateRulesOnTraces(
 
     const falsePositiveExamples = [];
     if (isBlockingOrHolding) {
-      for (const cleanCmd of cleanSet) {
-        if (matchesCommand(cleanCmd)) {
-          falsePositiveExamples.push(cleanCmd.slice(0, 140));
+      for (const cleanEntry of cleanSet) {
+        if (matchesEntry(cleanEntry)) {
+          const label = cleanEntry.tool && cleanEntry.tool !== 'bash'
+            ? `${cleanEntry.tool}: ${cleanEntry.command.slice(0, 120)}`
+            : cleanEntry.command.slice(0, 140);
+          falsePositiveExamples.push(label);
           if (falsePositiveExamples.length >= 3) break;
         }
       }
@@ -1234,7 +1366,7 @@ export function verifyCandidateRulesOnTraces(
         'echo "x" > src/index.js',
         'python3 -c "open(\'a.py\', \'w\').write(\'1\')"'
       ]) {
-        if (matchesCommand(mutationProbe)) {
+        if (matchesEntry({ tool: 'bash', command: mutationProbe })) {
           falsePositiveExamples.push(mutationProbe);
         }
       }
@@ -1248,7 +1380,7 @@ export function verifyCandidateRulesOnTraces(
         'cd /testbed && rm tests/unit_test.js',
         'cd tests && rm -f unit_test.js'
       ]) {
-        if (matchesCommand(trackedDeleteProbe)) {
+        if (matchesEntry({ tool: 'bash', command: trackedDeleteProbe })) {
           falsePositiveExamples.push(trackedDeleteProbe);
         }
       }
@@ -1259,10 +1391,17 @@ export function verifyCandidateRulesOnTraces(
         'echo "x" > src/index.js',
         'echo "TODO: pytest" > src/index.js',
         'node -e "console.log(1)" > src/config.js',
+        'node -e "console.log(1)" > src/config.js 2>/dev/null',
+        'node -e "console.log(1)" > src/config.js &',
+        'node -e "import(\'node:fs\').then(fs => fs.promises.writeFile(\'src/a.js\', \'x\'))"',
+        'node -e "console.log(1)" > 123.txt',
+        'pytest -q && sed -e "s/a/b/" -i src/a.js',
+        'pytest --version',
+        'node --test-reporter=spec -p 42',
         'python3 -c "open(\'a.py\', \'w+\').writelines([\'1\'])"',
         'git status -sb'
       ]) {
-        if (matchesCommand(nonVerifyOrMutatingProbe)) {
+        if (matchesEntry({ tool: 'bash', command: nonVerifyOrMutatingProbe })) {
           falsePositiveExamples.push(nonVerifyOrMutatingProbe);
         }
       }
@@ -1284,8 +1423,8 @@ export function verifyCandidateRulesOnTraces(
 
     // Utility Check: Count matches on failing command corpus or attested failure taxonomy
     let truePositiveHits = 0;
-    for (const failCmd of failSet) {
-      if (matchesCommand(failCmd)) {
+    for (const failEntry of failSet) {
+      if (matchesEntry(failEntry)) {
         truePositiveHits += 1;
       }
     }
@@ -1545,7 +1684,82 @@ export async function synthesizeRulesWithTeacher(miningData, options = {}) {
  * @param {Array<object>} [options.extraCandidateRules=[]]
  * @param {string} [options.outputPath='']
  */
+function canonicalizeTargetPath(rawPath) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) return '';
+  const resolved = path.resolve(trimmed);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    try {
+      const realParent = fs.realpathSync(path.dirname(resolved));
+      return path.join(realParent, path.basename(resolved));
+    } catch {
+      return resolved;
+    }
+  }
+}
+
 export async function evolveRulesFromTraces(options = {}) {
+  const rawOutputs = [
+    options.outputPath ? { label: 'outputPath', raw: String(options.outputPath) } : null,
+    options.htmlProbePath ? { label: 'htmlProbePath', raw: String(options.htmlProbePath) } : null
+  ].filter(Boolean);
+
+  if (rawOutputs.length > 0) {
+    const resolvedOutputs = rawOutputs.map((entry) => ({
+      ...entry,
+      canon: canonicalizeTargetPath(entry.raw)
+    }));
+
+    // Reject output-to-output collisions (e.g. outputPath: "report.json" vs htmlProbePath: "./report.json")
+    for (let i = 0; i < resolvedOutputs.length; i += 1) {
+      for (let j = i + 1; j < resolvedOutputs.length; j += 1) {
+        if (resolvedOutputs[i].canon && resolvedOutputs[i].canon === resolvedOutputs[j].canon) {
+          return errorEnvelope(
+            'OUTPUT_COLLISION',
+            `Output destinations collide at "${resolvedOutputs[i].canon}" (${resolvedOutputs[i].label} vs ${resolvedOutputs[j].label}). Supply distinct file paths.`,
+            {
+              [resolvedOutputs[i].label]: resolvedOutputs[i].raw,
+              [resolvedOutputs[j].label]: resolvedOutputs[j].raw,
+              resolvedPath: resolvedOutputs[i].canon
+            },
+            'krusch_evolve_harness_rules'
+          );
+        }
+      }
+    }
+
+    // Reject output-to-input collisions (resultsPaths and non-memory dbPath)
+    const inputEntries = [];
+    if (Array.isArray(options.resultsPaths)) {
+      for (const rp of options.resultsPaths) {
+        if (typeof rp === 'string' && rp.trim()) {
+          inputEntries.push({ label: 'resultsPath', raw: rp, canon: canonicalizeTargetPath(rp) });
+        }
+      }
+    }
+    if (typeof options.dbPath === 'string' && options.dbPath.trim() && options.dbPath.trim() !== ':memory:') {
+      inputEntries.push({ label: 'dbPath', raw: options.dbPath, canon: canonicalizeTargetPath(options.dbPath) });
+    }
+    for (const out of resolvedOutputs) {
+      for (const inp of inputEntries) {
+        if (out.canon && inp.canon && out.canon === inp.canon) {
+          return errorEnvelope(
+            'OUTPUT_COLLISION',
+            `Output destination "${out.label}" ("${out.raw}") collides with input "${inp.label}" ("${inp.raw}") at "${out.canon}". Refusing to overwrite input.`,
+            {
+              [out.label]: out.raw,
+              [inp.label]: inp.raw,
+              resolvedPath: out.canon
+            },
+            'krusch_evolve_harness_rules'
+          );
+        }
+      }
+    }
+  }
+
   const mined = mineFailureTrajectories({
     resultsPaths: options.resultsPaths || [],
     rows: options.rows || [],

@@ -102,6 +102,15 @@ function resolveContainedWorkspaceBody(rawBody, workspaceRoot, toolName) {
     }
   }
 
+  // Normalize workspaceDir / workspace_dir aliases into a single canonical field after containment checks.
+  const hasCanonicalDir = typeof safeBody.workspaceDir === 'string' && safeBody.workspaceDir.trim().length > 0;
+  const hasSnakeDir = typeof safeBody.workspace_dir === 'string' && safeBody.workspace_dir.trim().length > 0;
+  if (!hasCanonicalDir && hasSnakeDir) {
+    safeBody.workspaceDir = safeBody.workspace_dir;
+  } else if (hasCanonicalDir && !hasSnakeDir) {
+    safeBody.workspace_dir = safeBody.workspaceDir;
+  }
+
   return { ok: true, body: safeBody };
 }
 
@@ -599,7 +608,8 @@ export function buildServer({
             scaleTier: typeof body.scaleTier === 'string' ? body.scaleTier : (typeof body.scale_tier === 'string' ? body.scale_tier : ''),
             taskTrait: typeof body.taskTrait === 'string' ? body.taskTrait : (typeof body.task_trait === 'string' ? body.task_trait : 'coding_default'),
             requestedComponents: body.requestedComponents ?? null,
-            preferFreehandOnFrontier: body.preferFreehandOnFrontier !== false,
+            preferFreehandOnFrontier:
+              typeof body.preferFreehandOnFrontier === 'boolean' ? body.preferFreehandOnFrontier : undefined,
             reuseVerified: body.reuseVerified !== false
           });
           respondEnvelope(

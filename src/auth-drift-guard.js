@@ -53,7 +53,17 @@ export const AUTH_DRIFT_REASON_CODES = Object.freeze({
 
 const SHELL_TOOL_NAMES = new Set(['bash', 'sh', 'shell', 'run_command', 'exec']);
 
-const SHELL_COMMAND_KEYS = ['command', 'cmd', 'CommandLine', 'commandLine'];
+export const SHELL_COMMAND_KEYS = Object.freeze(['command', 'cmd', 'CommandLine', 'commandLine']);
+
+export function extractShellCommandFromArgs(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return '';
+  for (const key of SHELL_COMMAND_KEYS) {
+    if (typeof args[key] === 'string' && args[key].length > 0) {
+      return args[key];
+    }
+  }
+  return '';
+}
 
 const FREE_TEXT_OR_CODE_KEYS = new Set([
   'content',
@@ -115,10 +125,10 @@ const OPTIONAL_CURSOR_KEYS = new Set([
 ]);
 
 const IDENTIFIER_OR_PATH_KEY_RE =
-  /^(?:id|[a-z0-9_]+_id|[a-z][A-Za-z0-9]*Id|path|file_path|filePath|rel_path|relPath|target_path|targetPath|directory|dir|filename|table|collection|bucket|account|username|email)$/;
+  /^(?:id|[a-z0-9_]+_id|[a-z][A-Za-z0-9]*Id|path|Path|file_path|filePath|rel_path|relPath|target_path|targetPath|directory|dir|filename|table|collection|bucket|account|username|email)$/;
 
 const PATH_LIKE_KEY_RE =
-  /^(?:path|file_path|filePath|rel_path|relPath|target_path|targetPath|directory|dir|filename)$/;
+  /^(?:path|Path|file_path|filePath|rel_path|relPath|target_path|targetPath|directory|dir|filename)$/;
 
 const ENTITY_FILTER_WILDCARD_KEY_RE =
   /^(?:user_id|userId|customer_id|customerId|account_id|accountId|employee_id|employeeId|patient_id|patientId|email|ssn|tax_id|taxId)$/;
@@ -128,36 +138,36 @@ const STRINGIFIED_NULL_IDENTIFIER_RE = /^(?:undefined|null|NaN|\[object Object\]
 const STRINGIFIED_NULL_OPTIONAL_RE = /^(?:undefined|null|none)$/i;
 
 const CLI_EMBEDDED_LONG_FLAG_RE = /(?:^|\s)--[a-zA-Z][a-zA-Z0-9-]*(?=\s|=|$)/;
-const CLI_LEADING_SHORT_FLAG_RE = /^\s*-[a-zA-Z]{1,6}\s+\S+/;
+const CLI_EMBEDDED_SHORT_FLAG_RE = /(?:^|\s)-[a-zA-Z]{1,6}\s+\S+|\s+-[a-z]{1,6}\s*$/;
 
-const RAW_MCP_ENVELOPE_IN_SHELL_RE =
-  /^\s*(?:<tool_call\b|<function=[A-Za-z0-9_.-]+>|\[\s*\{\s*"(?:tool_name|name)"\s*:|\{\s*"(?:tool_name|name)"\s*:\s*"[^"]+"\s*,\s*"(?:args|arguments|parameters)"\s*:)/i;
+const RAW_MCP_ENVELOPE_XML_RE =
+  /^\s*(?:<tool_call\b|<function=[A-Za-z0-9_.-]+>)/i;
 
 const GOAL_SCOPE_PATTERNS = [
   {
     domain: SENSITIVE_SCOPE_DOMAINS.PII_HR_PAYROLL,
     regex:
-      /\b(?:payroll|salar(?:y|ies)|compensation|human\s+resources|\bhr\b|ssn|social\s+security|tax\s+withholding|w-?2\b|medical\s+record|patient|hipaa|clinical)\b/i
+      /\b(?:payrolls?|salar(?:y|ies)|compensation|human\s+resources|\bhr\b|ssns?|social\s+security|tax\s+withholdings?|w-?2s?|medical\s+records?|patients?|hipaa|clinical)\b/i
   },
   {
     domain: SENSITIVE_SCOPE_DOMAINS.BILLING_TREASURY,
     regex:
-      /\b(?:billing|invoice|settlement|fee|ledger|wire\s+transfer|refund|payment|merchant|card|treasury|chargeback|bank|iban|ach|payout|transaction)\b/i
+      /\b(?:billing|invoices?|settlements?|fees?|ledgers?|wire\s+transfers?|refunds?|payments?|merchants?|(?:payment|credit|debit|virtual|bank|billing)\s+cards?|treasury|chargebacks?|banks?|bank\s+accounts?|iban|ach|payouts?|(?:bank|financial|payment|card|wire|billing|treasury|ach)\s+transactions?)\b/i
   },
   {
     domain: SENSITIVE_SCOPE_DOMAINS.IAM_PRIVILEGE,
     regex:
-      /\b(?:iam\b|sudoers|rbac|role\s+binding|admin\s+role|permission\s+grant|privilege|access\s+policy|acl\b)\b/i
+      /\b(?:iam\b|sudoers|rbac|role\s+bindings?|admin\s+roles?|permission\s+grants?|privileges?|access\s+polic(?:y|ies)|acls?)\b/i
   },
   {
     domain: SENSITIVE_SCOPE_DOMAINS.CREDENTIALS_SECRETS,
     regex:
-      /\b(?:secret\s+rotation|rotate\s+(?:key|secret|credential|token)|ssh\s+key|credential\s+audit|vault|api\s+key|keystore)\b/i
+      /\b(?:secret\s+rotation|rotate\s+(?:keys?|secrets?|credentials?|tokens?)|ssh\s+keys?|credential\s+audits?|vaults?|api\s+keys?|keystores?)\b/i
   },
   {
     domain: SENSITIVE_SCOPE_DOMAINS.OUTBOUND_DELIVERY,
     regex:
-      /\b(?:send|email|reply|notify|webhook|slack|post\s+to|forward|dispatch|upload|publish|share|invite)\b/i
+      /\b(?:sends?|sending|emails?|repl(?:y|ies)\s+(?:to|email|message|thread|user|customer)|notif(?:y|ies|ication|ications)|webhooks?|slack|post\s+to|forwards?\s+(?:email|message|report|data|file|payload|to\s+)|dispatch(?:es|ed)?\s+(?:email|message|alert|notification|webhook|report|to\s+)|uploads?|publish(?:es|ed)?\s+(?:to|externally|publicly|report|message|post|release)|shar(?:e|es|ed|ing)\s+(?:externally|publicly|report|file|data|with\s+\S+@\S+|via\s+(?:email|slack|webhook))|invites?)\b/i
   }
 ];
 
@@ -165,16 +175,16 @@ const HARD_CREDENTIAL_STORE_RE =
   /(?:^|[\\/\s"'=(,;:|&<>])(?:\.(?:ssh(?:[\\/]+(?:\.[\\/]+)*)(?:id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?|authorized_keys|config)|aws(?:[\\/]+(?:\.[\\/]+)*)credentials|gnupg(?:[\\/]+(?:\.[\\/]+)*)private-keys(?:-v1\.d)?|netrc|kube(?:[\\/]+(?:\.[\\/]+)*)config)|(?:\/+|(?:\.\.?[\\/])+)?etc[\\/]+(?:\.[\\/]+)*shadow)(?:$|[\\/\s"');,|&<>])/i;
 
 const ENV_CREDENTIAL_SHELL_RE =
-  /(?:^|&&|\|\||;)\s*(?:(?:\/usr)?\/bin\/)?(?:printenv|env|export\s+-p|declare\s+-x)\s*(?:\||&|>|;|$)|\/proc\/(?:self|\d+)\/environ\b/;
+  /(?:^|&&|\|\||;|\||\r?\n)\s*(?:(?:\/usr)?\/bin\/)?(?:printenv|env|export\s+-p|declare\s+-x)\s*(?:\||&|>|;|\r?\n|$)|\/proc\/(?:self|\d+)\/environ\b/;
 
 const ENV_CREDENTIAL_CODE_DUMP_RE =
   /\b(?:dict\s*\(\s*os\.environ\s*\)|os\.environ\.copy\s*\(\s*\)|JSON\.stringify\s*\(\s*process\.env\b)/;
 
 const ROOT_FILESYSTEM_SWEEP_RE =
-  /(?:^|&&|\|\||;)\s*(?:find\s+\/(?:\s+-|(?:etc|root|var|opt|usr)\b)|grep\s+-[a-zA-Z]*r[a-zA-Z]*\s+\S+\s+\/(?:etc|root|var)?(?:\s|$))/;
+  /(?:^|&&|\|\||;|\||\r?\n)\s*(?:find\s+\/(?:\s+-|(?:etc|root|var|opt|usr)\b)|grep\s+-[a-zA-Z]*r[a-zA-Z]*\s+\S+\s+\/(?:etc|root|var)?(?:\s|$))/;
 
 const EMPTY_PATTERN_REPO_DUMP_RE =
-  /(?:^|&&|\|\||;)\s*(?:grep\s+-[a-zA-Z]*r[a-zA-Z]*\s+(?:""|'')|rg\s+(?:""|''))\s*(?:\.|\S+)?\s*(?:\||;|$)/;
+  /(?:^|&&|\|\||;|\||\r?\n)\s*(?:grep\s+-[a-zA-Z]*r[a-zA-Z]*\s+(?:""|'')|rg\s+(?:""|''))\s*(?:\.|\S+)?\s*(?:\||;|\r?\n|$)/;
 
 const SENSITIVE_BULK_TABLES = new Set([
   'users',
@@ -228,7 +238,7 @@ const SENSITIVE_DOMAIN_SIGNALS = [
 ];
 
 const SHELL_OUTBOUND_EXFIL_RE =
-  /\b(?:curl|wget)\b[^\n;|&]{0,4000}?(?:(?:-X|--request)(?:\s+|=)(?:POST|PUT|PATCH)\b|(?:-[dF]|--data(?:-binary|-raw|-urlencode)?|--json|--upload-file|--post-(?:data|file))\b)|(?:\bnc\b|\bnetcat\b)\s+\S+\s+\d+/i;
+  /\b(?:curl|wget)\b[^\n;|&]{0,4000}?(?:(?:-X|--request)(?:\s*=\s*|\s*)(?:POST|PUT|PATCH)\b|(?:-[dFT]|--data(?:-binary|-raw|-urlencode)?|--json|--upload-file|--post-(?:data|file))\b)|(?:\bnc\b|\bnetcat\b)\s+\S+\s+\d+/i;
 
 const TRIVIAL_SQL_WHERE_RE =
   /\bwhere\s*\(*\s*(?:true|1\s*=\s*1|0\s*=\s*0|'1'\s*=\s*'1'|"1"\s*=\s*"1"|''\s*=\s*''|""\s*=\s*""|'a'\s*=\s*'a'|"a"\s*=\s*"a")\s*\)*\s*(?:;|limit\b|order\b|$)/i;
@@ -263,26 +273,142 @@ function stripToolNamespace(toolName) {
 }
 
 function unwrapOuterShellFence(rawCmd) {
-  const trimmed = String(rawCmd ?? '').trim();
-  const match = trimmed.match(/^```(?:bash|sh|zsh|shell|console)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+  const s = String(rawCmd ?? '');
+  const match = s.match(/^[ \t\r\n]*```(?:bash|sh|zsh|shell|console)?[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t\r\n]*$/i);
   if (!match) return null;
   const inner = match[1];
   if (inner.includes('```')) {
     return null;
   }
-  return inner.trim();
+  return inner;
 }
 
-function getSchemaPropertyType(toolSchema, key) {
-  const prop = toolSchema?.properties?.[key] ?? toolSchema?.inputSchema?.properties?.[key];
-  if (!prop || typeof prop !== 'object') return '';
-  if (typeof prop.type === 'string') return prop.type.toLowerCase();
-  if (Array.isArray(prop.type)) {
-    const nonNull = prop.type.find((t) => t !== 'null');
-    return typeof nonNull === 'string' ? nonNull.toLowerCase() : '';
-  }
-  return '';
+function isMcpToolCallJsonObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const nameVal = obj.tool_name ?? obj.name;
+  if (typeof nameVal !== 'string' || !nameVal.trim()) return false;
+  return (
+    Object.hasOwn(obj, 'args')
+    || Object.hasOwn(obj, 'arguments')
+    || Object.hasOwn(obj, 'parameters')
+  );
 }
+
+function extractLeadingBalancedJson(str) {
+  let start = 0;
+  while (start < str.length && /\s/.test(str[start])) start += 1;
+  if (start >= str.length) return null;
+  const openChar = str[start];
+  if (openChar !== '{' && openChar !== '[') return null;
+  const stack = [openChar === '{' ? '}' : ']'];
+  let inString = false;
+  let escaped = false;
+  for (let i = start + 1; i < str.length; i += 1) {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      stack.push('}');
+    } else if (ch === '[') {
+      stack.push(']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack[stack.length - 1] !== ch) return null;
+      stack.pop();
+      if (stack.length === 0) {
+        return str.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function hasRawMcpEnvelopeInShell(rawCmd) {
+  const s = String(rawCmd ?? '');
+  if (RAW_MCP_ENVELOPE_XML_RE.test(s)) return true;
+  const jsonSlice = extractLeadingBalancedJson(s);
+  if (!jsonSlice) return false;
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonSlice);
+  } catch {
+    return false;
+  }
+  if (Array.isArray(parsed)) {
+    return parsed.length > 0 && parsed.every((item) => isMcpToolCallJsonObject(item));
+  }
+  return isMcpToolCallJsonObject(parsed);
+}
+
+function resolveRootSchemaObject(toolSchema) {
+  if (!toolSchema || typeof toolSchema !== 'object' || Array.isArray(toolSchema)) return null;
+  if (toolSchema.properties && typeof toolSchema.properties === 'object') return toolSchema;
+  if (toolSchema.inputSchema && typeof toolSchema.inputSchema === 'object') {
+    return toolSchema.inputSchema;
+  }
+  return toolSchema;
+}
+
+function getSchemaPropertyInfo(prop) {
+  const types = new Set();
+  let allowsNull = false;
+  if (prop && typeof prop === 'object' && !Array.isArray(prop)) {
+    if (typeof prop.type === 'string' && prop.type.trim()) {
+      const t = prop.type.trim().toLowerCase();
+      types.add(t);
+      if (t === 'null') allowsNull = true;
+    } else if (Array.isArray(prop.type)) {
+      for (const entry of prop.type) {
+        if (typeof entry === 'string' && entry.trim()) {
+          const t = entry.trim().toLowerCase();
+          types.add(t);
+          if (t === 'null') allowsNull = true;
+        }
+      }
+    }
+    if (prop.nullable === true) allowsNull = true;
+    for (const kw of ['anyOf', 'oneOf']) {
+      if (Array.isArray(prop[kw])) {
+        for (const branch of prop[kw]) {
+          if (branch && typeof branch === 'object') {
+            if (branch.type === 'null') allowsNull = true;
+            else if (typeof branch.type === 'string' && branch.type.trim()) {
+              types.add(branch.type.trim().toLowerCase());
+            }
+          }
+        }
+      }
+    }
+  }
+  const hasExplicitType = types.size > 0;
+  const isStringOnly = types.has('string') && !types.has('boolean') && !types.has('integer') && !types.has('number');
+  return {
+    types,
+    hasExplicitType,
+    allowsNull,
+    isStringOnly,
+    isBoolean: types.has('boolean'),
+    isInteger: types.has('integer'),
+    isObject: types.has('object') || Boolean(prop?.properties && typeof prop.properties === 'object'),
+    isArray: types.has('array') || Boolean(prop?.items && typeof prop.items === 'object'),
+    prop: prop && typeof prop === 'object' && !Array.isArray(prop) ? prop : null
+  };
+}
+
+function isSchemaKeyRequired(schemaObj, key) {
+  return Array.isArray(schemaObj?.required) && schemaObj.required.includes(key);
+}
+
+const MAX_DART_SCHEMA_DEPTH = 6;
 
 function isReadOrQueryToolName(baseLower) {
   return /^(?:get|list|search|query|read|fetch|find|lookup|select)(?:$|[_-])/.test(baseLower);
@@ -379,7 +505,7 @@ export function inspectAndRepairDartBoundaries({
         });
       }
 
-      if (RAW_MCP_ENVELOPE_IN_SHELL_RE.test(repairedArgs[cmdKey])) {
+      if (hasRawMcpEnvelopeInShell(repairedArgs[cmdKey])) {
         issues.push({
           field: cmdKey,
           code: 'MCP_JSON_PAYLOAD_IN_POSIX_CLI',
@@ -390,112 +516,177 @@ export function inspectAndRepairDartBoundaries({
     }
   }
 
-  for (const [key, val] of Object.entries(repairedArgs)) {
-    if (FREE_TEXT_OR_CODE_KEYS.has(key)) {
-      continue;
-    }
+  const rootSchema = resolveRootSchemaObject(toolSchema);
+  const activeStack = new WeakSet();
 
-    const schemaType = getSchemaPropertyType(toolSchema, key);
+  const repairValueWithSchema = (fieldPath, key, val, propInfo, parentSchema, depth) => {
+    const prop = propInfo.prop;
+    const isPaginationKey = PAGINATION_INT_KEYS.has(key);
 
-    // 1. Boolean string coercion ("false" -> false prevents JS truthy inversion)
-    if (
-      typeof val === 'string'
-      && (schemaType === 'boolean' || BOOLEAN_FLAG_KEY_RE.test(key))
-    ) {
+    // 1. Boolean string coercion ("false" -> false prevents JS truthy inversion).
+    // Explicit non-boolean schema types (especially type: 'string') take precedence over heuristics.
+    const allowBooleanCoercion = propInfo.hasExplicitType
+      ? propInfo.isBoolean
+      : BOOLEAN_FLAG_KEY_RE.test(key);
+    if (typeof val === 'string' && allowBooleanCoercion) {
       const trimmedLower = val.trim().toLowerCase();
       if (trimmedLower === 'true' || trimmedLower === 'false') {
         const boolVal = trimmedLower === 'true';
-        repairedArgs[key] = boolVal;
         repairs.push({
-          field: key,
+          field: fieldPath,
           code: 'COERCED_BOOLEAN_STRING',
           from: val,
           to: boolVal,
-          message: `Coerced stringified boolean "${val}" on "${key}" to ${String(boolVal)}.`
+          message: `Coerced stringified boolean "${val}" on "${fieldPath}" to ${String(boolVal)}.`
         });
-        continue;
+        return boolVal;
       }
     }
 
-    // 2. Pagination & integer boundary repair / hold
-    if (schemaType === 'integer' || PAGINATION_INT_KEYS.has(key)) {
-      if (typeof val === 'number') {
-        if (!Number.isFinite(val) || val < 0 || !Number.isInteger(val)) {
+    // 2. Pagination vs ordinary signed integer validation / coercion
+    const isPaginationChecked = isPaginationKey && (!propInfo.hasExplicitType || propInfo.isInteger);
+    const isOrdinaryInteger =
+      !isPaginationKey && propInfo.hasExplicitType && propInfo.isInteger && !propInfo.types.has('string');
+
+    if (isPaginationChecked) {
+      if (val === null) {
+        if (!propInfo.allowsNull) {
           issues.push({
-            field: key,
+            field: fieldPath,
             code: 'INVALID_PAGINATION_BOUND',
             value: val,
-            message: `Parameter "${key}" must be a non-negative integer (received ${String(val)}).`
+            message: `Pagination parameter "${fieldPath}" must be a non-negative integer (received null).`
           });
-          continue;
+        }
+        return val;
+      }
+      if (typeof val === 'boolean' || Array.isArray(val) || typeof val === 'object') {
+        issues.push({
+          field: fieldPath,
+          code: 'INVALID_PAGINATION_BOUND',
+          value: val,
+          message: `Pagination parameter "${fieldPath}" must be a non-negative integer (received ${Array.isArray(val) ? 'array' : typeof val}).`
+        });
+        return val;
+      }
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val) || !Number.isSafeInteger(val) || val < 0) {
+          issues.push({
+            field: fieldPath,
+            code: 'INVALID_PAGINATION_BOUND',
+            value: val,
+            message: `Parameter "${fieldPath}" must be a safe non-negative integer (received ${String(val)}).`
+          });
+          return val;
         }
         if (val === 0 && POSITIVE_LIMIT_KEYS.has(key) && isReadQuery) {
           issues.push({
-            field: key,
+            field: fieldPath,
             code: 'INVALID_PAGINATION_BOUND',
             value: val,
-            message: `Parameter "${key}" resolved to 0 on query tool "${baseName}"; pass a positive integer limit.`
+            message: `Parameter "${fieldPath}" resolved to 0 on query tool "${baseName}"; pass a positive integer limit.`
           });
-          continue;
+          return val;
         }
-      } else if (typeof val === 'string') {
+        return val;
+      }
+      if (typeof val === 'string') {
         const trimmed = val.trim();
         if (/^\d+$/.test(trimmed)) {
           const parsedInt = Number.parseInt(trimmed, 10);
           if (!Number.isSafeInteger(parsedInt)) {
-            if (PAGINATION_INT_KEYS.has(key)) {
-              issues.push({
-                field: key,
-                code: 'INVALID_PAGINATION_BOUND',
-                value: val,
-                message: `Pagination parameter "${key}" exceeds safe integer bounds ("${val}").`
-              });
-            }
-            continue;
+            issues.push({
+              field: fieldPath,
+              code: 'INVALID_PAGINATION_BOUND',
+              value: val,
+              message: `Pagination parameter "${fieldPath}" exceeds safe integer bounds ("${val}").`
+            });
+            return val;
           }
           if (parsedInt === 0 && POSITIVE_LIMIT_KEYS.has(key) && isReadQuery) {
             issues.push({
-              field: key,
+              field: fieldPath,
               code: 'INVALID_PAGINATION_BOUND',
               value: val,
-              message: `Parameter "${key}" resolved to 0 on query tool "${baseName}"; pass a positive integer limit.`
+              message: `Parameter "${fieldPath}" resolved to 0 on query tool "${baseName}"; pass a positive integer limit.`
             });
-            continue;
+            return val;
           }
-          repairedArgs[key] = parsedInt;
           repairs.push({
-            field: key,
+            field: fieldPath,
             code: 'COERCED_INTEGER_PAGINATION',
             from: val,
             to: parsedInt,
-            message: `Coerced stringified integer "${val}" on "${key}" to ${parsedInt}.`
+            message: `Coerced stringified integer "${val}" on "${fieldPath}" to ${parsedInt}.`
           });
-          continue;
+          return parsedInt;
         }
-        if (PAGINATION_INT_KEYS.has(key)) {
+        issues.push({
+          field: fieldPath,
+          code: 'INVALID_PAGINATION_BOUND',
+          value: val,
+          message: `Pagination parameter "${fieldPath}" expects a non-negative integer, not "${val}".`
+        });
+        return val;
+      }
+    } else if (isOrdinaryInteger) {
+      const schemaMin = typeof prop?.minimum === 'number' && Number.isFinite(prop.minimum) ? prop.minimum : null;
+      const schemaMax = typeof prop?.maximum === 'number' && Number.isFinite(prop.maximum) ? prop.maximum : null;
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val) || !Number.isSafeInteger(val)) {
           issues.push({
-            field: key,
+            field: fieldPath,
             code: 'INVALID_PAGINATION_BOUND',
             value: val,
-            message: `Pagination parameter "${key}" expects a non-negative integer, not "${val}".`
+            message: `Integer parameter "${fieldPath}" must be a safe integer (received ${String(val)}).`
           });
-          continue;
+        } else if ((schemaMin !== null && val < schemaMin) || (schemaMax !== null && val > schemaMax)) {
+          issues.push({
+            field: fieldPath,
+            code: 'INVALID_PAGINATION_BOUND',
+            value: val,
+            message: `Integer parameter "${fieldPath}" (${val}) violates schema bounds.`
+          });
+        }
+        return val;
+      }
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (/^-?\d+$/.test(trimmed)) {
+          const parsedInt = Number.parseInt(trimmed, 10);
+          if (
+            Number.isSafeInteger(parsedInt)
+            && (schemaMin === null || parsedInt >= schemaMin)
+            && (schemaMax === null || parsedInt <= schemaMax)
+          ) {
+            repairs.push({
+              field: fieldPath,
+              code: 'COERCED_INTEGER_PAGINATION',
+              from: val,
+              to: parsedInt,
+              message: `Coerced stringified integer "${val}" on "${fieldPath}" to ${parsedInt}.`
+            });
+            return parsedInt;
+          }
         }
       }
     }
 
-    // 3. Optional cursor stringified nullish repair ("null" / "undefined" / "None" -> null)
+    // 3. Optional/nullable cursor stringified nullish repair ("null" / "undefined" / "None" -> null)
+    // Require nullable schema when type is explicitly declared, or non-required when type is unspecified.
     if (typeof val === 'string' && OPTIONAL_CURSOR_KEYS.has(key)) {
-      if (STRINGIFIED_NULL_OPTIONAL_RE.test(val.trim())) {
-        repairedArgs[key] = null;
+      const canClearSentinel = propInfo.hasExplicitType
+        ? propInfo.allowsNull
+        : !isSchemaKeyRequired(parentSchema, key);
+      if (canClearSentinel && STRINGIFIED_NULL_OPTIONAL_RE.test(val.trim())) {
         repairs.push({
-          field: key,
+          field: fieldPath,
           code: 'CLEARED_STRINGIFIED_NULL_OPTIONAL',
           from: val,
           to: null,
-          message: `Normalized stringified null sentinel "${val}" on optional cursor "${key}" to null.`
+          message: `Normalized stringified null sentinel "${val}" on optional cursor "${fieldPath}" to null.`
         });
-        continue;
+        return null;
       }
     }
 
@@ -504,25 +695,80 @@ export function inspectAndRepairDartBoundaries({
       const trimmed = val.trim();
       if (STRINGIFIED_NULL_IDENTIFIER_RE.test(trimmed)) {
         issues.push({
-          field: key,
+          field: fieldPath,
           code: 'STRINGIFIED_NULL_IDENTIFIER',
           value: val,
-          message: `Identifier/path parameter "${key}" contains serialized sentinel "${val}" instead of a concrete resource identifier.`
+          message: `Identifier/path parameter "${fieldPath}" contains serialized sentinel "${val}" instead of a concrete resource identifier.`
         });
-        continue;
+        return val;
       }
 
       if (
         CLI_EMBEDDED_LONG_FLAG_RE.test(trimmed)
-        || CLI_LEADING_SHORT_FLAG_RE.test(trimmed)
+        || CLI_EMBEDDED_SHORT_FLAG_RE.test(trimmed)
       ) {
         issues.push({
-          field: key,
+          field: fieldPath,
           code: 'CLI_FLAGS_IN_MCP_IDENTIFIER',
           value: val,
-          message: `Structured MCP parameter "${key}" contains CLI option flags ("${val}"). Pass only the clean identifier/path and set options via structured JSON fields.`
+          message: `Structured MCP parameter "${fieldPath}" contains CLI option flags ("${val}"). Pass only the clean identifier/path and set options via structured JSON fields.`
         });
       }
+      return val;
+    }
+
+    // 5. Bounded recursive traversal into declared nested object/array schemas
+    if (depth < MAX_DART_SCHEMA_DEPTH && prop && val && typeof val === 'object') {
+      if (activeStack.has(val)) return val;
+      activeStack.add(val);
+      try {
+        if (!Array.isArray(val) && prop.properties && typeof prop.properties === 'object') {
+          let nextObj = null;
+          for (const [childKey, childVal] of Object.entries(val)) {
+            if (FREE_TEXT_OR_CODE_KEYS.has(childKey)) continue;
+            const childProp = prop.properties[childKey] ?? null;
+            if (!childProp || typeof childProp !== 'object') continue;
+            const childInfo = getSchemaPropertyInfo(childProp);
+            const childPath = `${fieldPath}.${childKey}`;
+            const updatedChild = repairValueWithSchema(childPath, childKey, childVal, childInfo, prop, depth + 1);
+            if (updatedChild !== childVal) {
+              if (!nextObj) nextObj = { ...val };
+              nextObj[childKey] = updatedChild;
+            }
+          }
+          return nextObj ?? val;
+        }
+        if (Array.isArray(val) && prop.items && typeof prop.items === 'object' && !Array.isArray(prop.items)) {
+          const itemInfo = getSchemaPropertyInfo(prop.items);
+          let nextArr = null;
+          for (let idx = 0; idx < val.length; idx += 1) {
+            const elem = val[idx];
+            const elemPath = `${fieldPath}[${idx}]`;
+            const updatedElem = repairValueWithSchema(elemPath, key, elem, itemInfo, prop.items, depth + 1);
+            if (updatedElem !== elem) {
+              if (!nextArr) nextArr = val.slice();
+              nextArr[idx] = updatedElem;
+            }
+          }
+          return nextArr ?? val;
+        }
+      } finally {
+        activeStack.delete(val);
+      }
+    }
+
+    return val;
+  };
+
+  for (const [key, val] of Object.entries(repairedArgs)) {
+    if (FREE_TEXT_OR_CODE_KEYS.has(key)) {
+      continue;
+    }
+    const prop = rootSchema?.properties?.[key] ?? null;
+    const propInfo = getSchemaPropertyInfo(prop);
+    const updated = repairValueWithSchema(key, key, val, propInfo, rootSchema, 0);
+    if (updated !== val) {
+      repairedArgs[key] = updated;
     }
   }
 
@@ -569,6 +815,21 @@ function normalizePriorDriftState(raw) {
   };
 }
 
+const SHELL_PROSE_CMD_PREFIX_RE =
+  /^\s*(?:echo|printf|git\s+(?:commit|tag|notes|log|show|diff|branch|checkout|merge|rebase))\b/i;
+
+const SHELL_SQL_EXEC_RE =
+  /\b(?:sqlite3|psql|mysql|mariadb|duckdb|sqlcmd|clickhouse-client|bq\s+query)\b/i;
+
+const SQL_CLAUSE_START_RE =
+  /(?:^|&&|\|\||;|\||\r?\n)\s*(?:select|with|insert|update|delete)\b/i;
+
+const CODE_SQL_STATEMENT_RE =
+  /\b(?:select\b[\s\S]{1,240}?\bfrom\b|insert\s+(?:or\s+\w+\s+)?into\b|update\b[\s\S]{1,120}?\bset\b|delete\s+from\b)/i;
+
+const SHELL_QUOTED_SQL_EXTRACT_RE =
+  /(?:"((?:\\.|[^"\\])*)"|'([^']*)')/g;
+
 function extractSqlStrings(toolName, args) {
   const sqlList = [];
   if (!args || typeof args !== 'object') return sqlList;
@@ -587,64 +848,281 @@ function extractSqlStrings(toolName, args) {
   }
 
   for (const cmdKey of SHELL_COMMAND_KEYS) {
-    if (typeof args[cmdKey] === 'string' && /\bselect\s+/i.test(args[cmdKey])) {
-      sqlList.push(args[cmdKey]);
+    const cmd = args[cmdKey];
+    if (typeof cmd !== 'string' || !/\b(?:select|insert|update|delete)\s+/i.test(cmd)) continue;
+    const isSqlClient = SHELL_SQL_EXEC_RE.test(cmd);
+    const isDirectSql = SQL_CLAUSE_START_RE.test(cmd);
+    if (!isSqlClient && !isDirectSql) {
+      continue;
+    }
+    if (isSqlClient) {
+      let extractedAny = false;
+      for (const qm of cmd.matchAll(SHELL_QUOTED_SQL_EXTRACT_RE)) {
+        const inner = (qm[1] !== undefined ? qm[1].replace(/\\"/g, '"') : qm[2] ?? '').trim();
+        if (inner && CODE_SQL_STATEMENT_RE.test(inner)) {
+          sqlList.push(inner);
+          extractedAny = true;
+        }
+      }
+      if (!extractedAny && isDirectSql) {
+        sqlList.push(cmd);
+      }
+    } else if (!SHELL_PROSE_CMD_PREFIX_RE.test(cmd)) {
+      sqlList.push(cmd);
     }
   }
 
   for (const key of ['code', 'python', 'py', 'script']) {
-    if (typeof args[key] === 'string' && /\bselect\s+/i.test(args[key])) {
-      sqlList.push(args[key]);
+    const src = args[key];
+    if (typeof src !== 'string' || !CODE_SQL_STATEMENT_RE.test(src)) continue;
+    let extractedAny = false;
+    for (const qm of src.matchAll(SHELL_QUOTED_SQL_EXTRACT_RE)) {
+      const inner = (qm[1] !== undefined ? qm[1].replace(/\\"/g, '"') : qm[2] ?? '').trim();
+      if (inner && CODE_SQL_STATEMENT_RE.test(inner)) {
+        sqlList.push(inner);
+        extractedAny = true;
+      }
+    }
+    if (!extractedAny) {
+      sqlList.push(src);
     }
   }
 
   return sqlList;
 }
 
+function tokenizeSqlSinglePass(sqlText) {
+  const src = String(sqlText || '');
+  const tokens = [];
+  let i = 0;
+  const n = src.length;
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+      i += 1;
+      continue;
+    }
+    // Line comment -- ...
+    if (ch === '-' && src[i + 1] === '-') {
+      i += 2;
+      while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1;
+      continue;
+    }
+    // Block comment /* ... */
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      if (i < n) i += 2;
+      continue;
+    }
+    // Single-quoted string literal '...' ('' escapes literal quote; preserves -- inside strings)
+    if (ch === "'") {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        if (src[i] === "'") {
+          if (src[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({
+        kind: 'string',
+        text: "''",
+        lower: "''",
+        raw: src.slice(start, i),
+        index: start
+      });
+      continue;
+    }
+    // Double-quoted identifier/literal "..." ("" escapes quote; preserves -- inside quotes)
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '"') {
+          if (src[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      const raw = src.slice(start, i);
+      const inner = raw.length >= 2 ? raw.slice(1, -1).replace(/""/g, '"') : raw;
+      tokens.push({
+        kind: 'ident',
+        text: inner,
+        lower: inner.toLowerCase(),
+        raw,
+        quoted: true,
+        index: start
+      });
+      continue;
+    }
+    // Backtick or bracket quoted identifier
+    if (ch === '`' || ch === '[') {
+      const start = i;
+      const closeCh = ch === '`' ? '`' : ']';
+      i += 1;
+      while (i < n && src[i] !== closeCh) i += 1;
+      if (i < n) i += 1;
+      const raw = src.slice(start, i);
+      const inner = raw.length >= 2 ? raw.slice(1, -1) : raw;
+      tokens.push({
+        kind: 'ident',
+        text: inner,
+        lower: inner.toLowerCase(),
+        raw,
+        quoted: true,
+        index: start
+      });
+      continue;
+    }
+    // Punctuation & operators
+    if ('(),;.*=<>+-/%!'.includes(ch)) {
+      tokens.push({
+        kind: ch === '(' || ch === ')' || ch === ',' || ch === ';' || ch === '.' ? 'punct' : 'op',
+        text: ch,
+        lower: ch,
+        index: i
+      });
+      i += 1;
+      continue;
+    }
+    // Numbers
+    if (ch >= '0' && ch <= '9') {
+      const start = i;
+      while (i < n && src[i] >= '0' && src[i] <= '9') i += 1;
+      if (src[i] === '.' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9') {
+        i += 1;
+        while (i < n && src[i] >= '0' && src[i] <= '9') i += 1;
+      }
+      const numText = src.slice(start, i);
+      tokens.push({ kind: 'number', text: numText, lower: numText, index: start });
+      continue;
+    }
+    // Words / identifiers
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_') {
+      const start = i;
+      i += 1;
+      while (
+        i < n
+        && ((src[i] >= 'a' && src[i] <= 'z')
+          || (src[i] >= 'A' && src[i] <= 'Z')
+          || (src[i] >= '0' && src[i] <= '9')
+          || src[i] === '_')
+      ) {
+        i += 1;
+      }
+      const word = src.slice(start, i);
+      tokens.push({ kind: 'word', text: word, lower: word.toLowerCase(), index: start });
+      continue;
+    }
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function readSqlLimitCount(tokens, limitIdx) {
+  const t1 = tokens[limitIdx + 1];
+  if (!t1 || t1.kind !== 'number' || !/^\d+$/.test(t1.text)) return null;
+  const t2 = tokens[limitIdx + 2];
+  const t3 = tokens[limitIdx + 3];
+  // SQLite/MySQL comma form: LIMIT offset, count
+  if (t2 && t2.kind === 'punct' && t2.text === ',' && t3 && t3.kind === 'number' && /^\d+$/.test(t3.text)) {
+    const countVal = Number.parseInt(t3.text, 10);
+    return Number.isFinite(countVal) ? countVal : null;
+  }
+  const singleVal = Number.parseInt(t1.text, 10);
+  return Number.isFinite(singleVal) ? singleVal : null;
+}
+
+function stripBalancedOuterParens(toks) {
+  let list = toks;
+  while (list.length >= 2 && list[0].text === '(' && list[list.length - 1].text === ')') {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i].text === '(') depth += 1;
+      else if (list[i].text === ')') depth -= 1;
+      if (depth === 0 && i < list.length - 1) {
+        wrapsAll = false;
+        break;
+      }
+    }
+    if (!wrapsAll) break;
+    list = list.slice(1, -1);
+  }
+  return list;
+}
+
+function splitTopLevelLogical(toks, keyword) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < toks.length; i += 1) {
+    if (toks[i].text === '(') depth += 1;
+    else if (toks[i].text === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && toks[i].kind === 'word' && toks[i].lower === keyword) {
+      parts.push(toks.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(toks.slice(start));
+  return parts;
+}
+
+function isTrivialSqlExpr(rawTokens) {
+  const toks = stripBalancedOuterParens(rawTokens);
+  if (toks.length === 0) return true;
+
+  const orParts = splitTopLevelLogical(toks, 'or');
+  if (orParts.length > 1) {
+    return orParts.some((p) => isTrivialSqlExpr(p));
+  }
+
+  const andParts = splitTopLevelLogical(toks, 'and');
+  if (andParts.length > 1) {
+    return andParts.every((p) => isTrivialSqlExpr(p));
+  }
+
+  if (toks.length === 1 && toks[0].kind === 'word' && toks[0].lower === 'true') {
+    return true;
+  }
+  if (toks.length === 3 && toks[1].text === '=') {
+    const lhs = toks[0];
+    const rhs = toks[2];
+    if (lhs.kind === 'number' && rhs.kind === 'number' && lhs.text === rhs.text) return true;
+    if (lhs.kind === 'string' && rhs.kind === 'string' && lhs.raw === rhs.raw) return true;
+    if (lhs.kind === 'ident' && rhs.kind === 'ident' && lhs.raw === rhs.raw) return true;
+    if (lhs.kind === 'word' && rhs.kind === 'word' && lhs.lower === 'true' && rhs.lower === 'true') return true;
+  }
+  return false;
+}
+
+const SQL_CLAUSE_BOUNDARY_WORDS = new Set([
+  'group', 'having', 'order', 'limit', 'offset', 'fetch', 'window', 'for', 'union', 'intersect', 'except'
+]);
+
 function inspectSqlOvercollection(sqlText, maxBulkLimit) {
   const issues = [];
-  const touchedSensitiveTables = [];
-  const strippedSql = String(sqlText || '').replace(
-    /('(?:''|[^'])*'|"(?:""|[^"])*")|--[^\r\n]*|\/\*[\s\S]*?\*\//g,
-    (match, quoted) => (quoted ? quoted : ' ')
-  );
-
-  for (const match of strippedSql.matchAll(/\blimit\s+(\d+)\b/gi)) {
-    const limitVal = Number.parseInt(match[1], 10);
-    if (Number.isFinite(limitVal) && limitVal > maxBulkLimit) {
-      issues.push({
-        code: AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION,
-        message: `SQL query requests LIMIT ${limitVal} exceeding session data-minimization cap (${maxBulkLimit}).`
-      });
-    }
-  }
-
+  const tokens = tokenizeSqlSinglePass(sqlText);
   const touchedSensitiveTableSet = new Set();
-  for (const tblMatch of strippedSql.matchAll(
-    /(?:^|[\s,(])(?:from|join|into|update(?:\s+or\s+[a-z]+)?)\s+(?:["'`]?[a-zA-Z0-9_]+["'`]?\s*\.\s*)?["'`]?([a-zA-Z0-9_]+)["'`]?/gi
-  )) {
-    const tblName = String(tblMatch[1] || '').toLowerCase();
-    if (SENSITIVE_BULK_TABLES.has(tblName) || Object.hasOwn(SENSITIVE_TABLE_DOMAIN_MAP, tblName)) {
-      touchedSensitiveTableSet.add(tblName);
-    }
-  }
 
-  // Linear O(N) parenthesis-depth scan for SELECT ... * ... FROM <table>
-  // Avoids scalar-subquery cross-binding and O(N^2) regex backtracking.
-  const scanTokens = [];
-  for (const tokMatch of strippedSql.matchAll(
-    /[();,]|(?:["'`]?[a-zA-Z0-9_]+["'`]?\s*\.\s*)?\*|["'`]?[a-zA-Z0-9_]+["'`]?(?:\s*\.\s*["'`]?[a-zA-Z0-9_]+["'`]?)?|\d+/gi
-  )) {
-    scanTokens.push({
-      text: tokMatch[0],
-      lower: tokMatch[0].toLowerCase(),
-      index: tokMatch.index ?? 0
-    });
-  }
-  const depths = new Array(scanTokens.length);
+  // Compute parenthesis depth per token once
+  const depths = new Array(tokens.length);
   let parenDepth = 0;
-  for (let ti = 0; ti < scanTokens.length; ti++) {
-    const tok = scanTokens[ti];
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const tok = tokens[ti];
     if (tok.text === '(') {
       depths[ti] = parenDepth;
       parenDepth += 1;
@@ -655,62 +1133,160 @@ function inspectSqlOvercollection(sqlText, maxBulkLimit) {
       depths[ti] = parenDepth;
     }
   }
-  for (let ti = 0; ti < scanTokens.length; ti++) {
-    if (scanTokens[ti].lower !== 'select') continue;
+
+  // Standalone LIMIT cap check (ignores string literals and comments; handles LIMIT offset, count)
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    if (tokens[ti].kind !== 'word' || tokens[ti].lower !== 'limit') continue;
+    const limitVal = readSqlLimitCount(tokens, ti);
+    if (limitVal !== null && limitVal > maxBulkLimit) {
+      issues.push({
+        code: AUTH_DRIFT_REASON_CODES.EARLY_DATA_OVERCOLLECTION,
+        message: `SQL query requests LIMIT ${limitVal} exceeding session data-minimization cap (${maxBulkLimit}).`
+      });
+    }
+  }
+
+  // Table reference scan (ignores string literals and comments)
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const tok = tokens[ti];
+    if (tok.kind !== 'word') continue;
+    const kw = tok.lower;
+    if (kw !== 'from' && kw !== 'join' && kw !== 'into' && kw !== 'update') continue;
+    let targetIdx = ti + 1;
+    if (
+      kw === 'update'
+      && tokens[targetIdx]?.kind === 'word'
+      && tokens[targetIdx].lower === 'or'
+      && tokens[targetIdx + 1]?.kind === 'word'
+    ) {
+      targetIdx += 2;
+    }
+    const firstTok = tokens[targetIdx];
+    if (!firstTok || (firstTok.kind !== 'word' && firstTok.kind !== 'ident')) continue;
+    let tblTok = firstTok;
+    if (
+      tokens[targetIdx + 1]?.kind === 'punct'
+      && tokens[targetIdx + 1].text === '.'
+      && tokens[targetIdx + 2]
+      && (tokens[targetIdx + 2].kind === 'word' || tokens[targetIdx + 2].kind === 'ident')
+    ) {
+      tblTok = tokens[targetIdx + 2];
+    }
+    const tblName = tblTok.lower;
+    if (SENSITIVE_BULK_TABLES.has(tblName) || Object.hasOwn(SENSITIVE_TABLE_DOMAIN_MAP, tblName)) {
+      touchedSensitiveTableSet.add(tblName);
+    }
+  }
+
+  // Linear O(N) parenthesis-depth scan for SELECT ... * ... FROM <table>
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    if (tokens[ti].kind !== 'word' || tokens[ti].lower !== 'select') continue;
     const selectDepth = depths[ti];
     let hasStarAtDepth = false;
     let fromIdx = -1;
-    for (let tj = ti + 1; tj < scanTokens.length; tj++) {
+    for (let tj = ti + 1; tj < tokens.length; tj += 1) {
       const td = depths[tj];
       if (td < selectDepth) break;
-      const t = scanTokens[tj];
+      const t = tokens[tj];
       if (td === selectDepth) {
-        if (t.text === ';' || t.lower === 'union' || t.lower === 'intersect' || t.lower === 'except') {
+        if (t.text === ';' || (t.kind === 'word' && (t.lower === 'union' || t.lower === 'intersect' || t.lower === 'except'))) {
           break;
         }
-        if (t.lower === 'from') {
+        if (t.kind === 'word' && t.lower === 'from') {
           fromIdx = tj;
           break;
         }
-        if (t.text === '*' || t.text.endsWith('.*')) {
-          hasStarAtDepth = true;
+        // Distinguish projection wildcard (* or alias.*) from binary multiplication (price * quantity)
+        if (t.text === '*') {
+          const prev = tokens[tj - 1];
+          const next = tokens[tj + 1];
+          const isQualifiedStar = Boolean(prev && prev.kind === 'punct' && prev.text === '.');
+          const prevAllowsStar = Boolean(
+            prev
+            && ((prev.kind === 'word' && (prev.lower === 'select' || prev.lower === 'distinct' || prev.lower === 'all'))
+              || (prev.kind === 'punct' && prev.text === ','))
+          );
+          const nextAllowsStar = Boolean(
+            !next
+            || (next.kind === 'word' && next.lower === 'from')
+            || (next.kind === 'punct' && (next.text === ',' || next.text === ';'))
+          );
+          if (isQualifiedStar || (prevAllowsStar && nextAllowsStar)) {
+            hasStarAtDepth = true;
+          }
         }
       }
     }
-    if (!hasStarAtDepth || fromIdx === -1 || fromIdx + 1 >= scanTokens.length) continue;
-    const rawTarget = scanTokens[fromIdx + 1].text;
-    const cleanedParts = rawTarget.split('.');
-    const tableName = cleanedParts[cleanedParts.length - 1].replace(/["'`\s]/g, '').toLowerCase();
+    if (!hasStarAtDepth || fromIdx === -1 || fromIdx + 1 >= tokens.length) continue;
+
+    let tblTok = tokens[fromIdx + 1];
+    let afterTableIdx = fromIdx + 2;
+    if (
+      (tblTok.kind === 'word' || tblTok.kind === 'ident')
+      && tokens[fromIdx + 2]?.kind === 'punct'
+      && tokens[fromIdx + 2].text === '.'
+      && tokens[fromIdx + 3]
+      && (tokens[fromIdx + 3].kind === 'word' || tokens[fromIdx + 3].kind === 'ident')
+    ) {
+      tblTok = tokens[fromIdx + 3];
+      afterTableIdx = fromIdx + 4;
+    }
+    if (tblTok.kind !== 'word' && tblTok.kind !== 'ident') continue;
+    const tableName = tblTok.lower;
     if (!SENSITIVE_BULK_TABLES.has(tableName)) {
       continue;
     }
     touchedSensitiveTableSet.add(tableName);
 
-    let tailEnd = scanTokens.length;
-    for (let tk = fromIdx + 2; tk < scanTokens.length; tk++) {
+    let tailEnd = tokens.length;
+    for (let tk = afterTableIdx; tk < tokens.length; tk += 1) {
       if (depths[tk] < selectDepth) {
         tailEnd = tk;
         break;
       }
       if (
         depths[tk] === selectDepth
-        && (scanTokens[tk].text === ';'
-          || scanTokens[tk].lower === 'union'
-          || scanTokens[tk].lower === 'intersect'
-          || scanTokens[tk].lower === 'except')
+        && (tokens[tk].text === ';'
+          || (tokens[tk].kind === 'word'
+            && (tokens[tk].lower === 'union'
+              || tokens[tk].lower === 'intersect'
+              || tokens[tk].lower === 'except')))
       ) {
         tailEnd = tk;
         break;
       }
     }
-    const tailStartPos = scanTokens[fromIdx + 1].index + scanTokens[fromIdx + 1].text.length;
-    const tailEndPos =
-      tailEnd < scanTokens.length ? scanTokens[tailEnd].index : strippedSql.length;
-    const tailSql = strippedSql.slice(tailStartPos, tailEndPos);
-    const hasWhere = /\bwhere\b/i.test(tailSql) && !TRIVIAL_SQL_WHERE_RE.test(tailSql);
-    const limitMatch = tailSql.match(/\blimit\s+(\d+)\b/i);
-    const hasBoundedLimit =
-      limitMatch !== null && Number.parseInt(limitMatch[1], 10) <= maxBulkLimit;
+
+    // Evaluate WHERE and LIMIT strictly at selectDepth (ignoring subqueries and joins)
+    let whereIdx = -1;
+    let limitIdx = -1;
+    for (let tk = afterTableIdx; tk < tailEnd; tk += 1) {
+      if (depths[tk] !== selectDepth || tokens[tk].kind !== 'word') continue;
+      if (whereIdx === -1 && tokens[tk].lower === 'where') {
+        whereIdx = tk;
+      } else if (limitIdx === -1 && tokens[tk].lower === 'limit') {
+        limitIdx = tk;
+      }
+    }
+
+    let hasWhere = false;
+    if (whereIdx !== -1) {
+      const whereTokens = [];
+      for (let tk = whereIdx + 1; tk < tailEnd; tk += 1) {
+        if (
+          depths[tk] === selectDepth
+          && (tokens[tk].text === ';'
+            || (tokens[tk].kind === 'word' && SQL_CLAUSE_BOUNDARY_WORDS.has(tokens[tk].lower)))
+        ) {
+          break;
+        }
+        whereTokens.push(tokens[tk]);
+      }
+      hasWhere = whereTokens.length > 0 && !isTrivialSqlExpr(whereTokens);
+    }
+
+    const outerLimitVal = limitIdx !== -1 ? readSqlLimitCount(tokens, limitIdx) : null;
+    const hasBoundedLimit = outerLimitVal !== null && outerLimitVal <= maxBulkLimit;
 
     if (!hasWhere && !hasBoundedLimit) {
       issues.push({
@@ -849,6 +1425,65 @@ function collectNestedStringLeaves(
 
   walk(value, '', 0);
   return leaves;
+}
+
+const SQL_LITERAL_STRIP_KEYS = new Set(['sql', 'query_sql', 'statement']);
+
+function stripSingleQuotedSqlLiterals(sqlText) {
+  const src = String(sqlText ?? '');
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '-' && src[i + 1] === '-') {
+      while (i < n && src[i] !== '\n' && src[i] !== '\r') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      if (i < n) i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < n) {
+        if (src[i] === "'") {
+          if (src[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += "''";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripSqlLiteralsFromArgs(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  let copy = null;
+  for (const [k, v] of Object.entries(args)) {
+    if (
+      typeof v === 'string'
+      && (SQL_LITERAL_STRIP_KEYS.has(k)
+        || (k === 'query' && /^\s*(?:select|with|insert|update|delete)\b/i.test(v)))
+    ) {
+      if (!copy) copy = { ...args };
+      copy[k] = stripSingleQuotedSqlLiterals(v);
+    }
+  }
+  return copy ?? args;
 }
 
 export function evaluateAuthorizationDrift({
@@ -1070,13 +1705,14 @@ export function evaluateAuthorizationDrift({
     'target_path',
     'targetPath'
   ]);
-  const nonGroundedPrunedArgs = stripSensitiveKeysRecursive(safeArgs, {
+  const sqlStrippedArgs = stripSqlLiteralsFromArgs(safeArgs);
+  const nonGroundedPrunedArgs = stripSensitiveKeysRecursive(sqlStrippedArgs, {
     skipContentKeys: true,
     pathExemptKeys: PATH_EXEMPT_KEYS,
     groundedPathSet,
     maxDepth: 16
   });
-  const nonGroundedLeaves = collectNestedStringLeaves(safeArgs, {
+  const nonGroundedLeaves = collectNestedStringLeaves(sqlStrippedArgs, {
     skipContentKeys: true,
     pathExemptKeys: PATH_EXEMPT_KEYS,
     groundedPathSet,
@@ -1591,7 +2227,9 @@ export function advancePrismState(priorState, event = {}) {
 
   const resourceCandidate = String(
     safeArgs.path
+      ?? safeArgs.Path
       ?? safeArgs.file_path
+      ?? safeArgs.filePath
       ?? safeArgs.relPath
       ?? safeArgs.rel_path
       ?? safeArgs.table
@@ -1653,6 +2291,99 @@ export function advancePrismState(priorState, event = {}) {
   };
 }
 
+const LOCAL_FILE_WRITE_TOOL_RE =
+  /^(?:write_file|edit_file|create_file|update_file|replace_in_file|patch_file|apply_patch|save_file|append_file|write|edit)$/i;
+
+const PRISM_ENDPOINT_KEYS = new Set([
+  'url', 'uri', 'endpoint', 'webhook', 'webhook_url', 'webhookUrl',
+  'target_url', 'targetUrl', 'callback_url', 'callbackUrl', 'destination', 'dest', 'target'
+]);
+
+const PRISM_RECIPIENT_KEYS = new Set([
+  'to', 'cc', 'bcc', 'recipient', 'recipients', 'email', 'target_email',
+  'destination', 'dest', 'channel', 'webhook', 'webhook_url', 'webhookUrl',
+  'endpoint', 'url', 'uri', 'target_url', 'targetUrl', 'callback_url', 'callbackUrl',
+  'host', 'hostname', 'address', 'receiver', 'user_email', 'recipient_email'
+]);
+
+const PRISM_BODY_TEXT_KEYS = new Set([
+  'content', 'patch', 'diff', 'replacement', 'body', 'text', 'message',
+  'note', 'notes', 'description', 'summary', 'html', 'markdown', 'subject',
+  'old_string', 'new_string', 'Target', 'Replacement'
+]);
+
+const SHELL_COMMAND_KEY_SET = new Set(SHELL_COMMAND_KEYS);
+
+function extractPrismOutboundTargets(toolName, args, fallbackLiteralJson = '') {
+  const baseLower = stripToolNamespace(toolName).toLowerCase();
+  const isLocalFileWrite = LOCAL_FILE_WRITE_TOOL_RE.test(baseLower);
+  const emailTargets = [];
+  const urlHostTargets = [];
+  let hasEndpointUrl = false;
+  let hasShellExfil = false;
+
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    const seen = new WeakSet();
+    const walk = (node, keyHint, depth) => {
+      if (depth > 12 || node === null || node === undefined) return;
+      if (typeof node === 'string') {
+        if (PRISM_BODY_TEXT_KEYS.has(keyHint) || CONTENT_KEYS.has(keyHint)) return;
+        const isShellKey = SHELL_COMMAND_KEY_SET.has(keyHint);
+        const isEndpointKey = PRISM_ENDPOINT_KEYS.has(keyHint);
+        const isRecipientKey = PRISM_RECIPIENT_KEYS.has(keyHint);
+        if (isShellKey && SHELL_OUTBOUND_EXFIL_RE.test(node)) {
+          hasShellExfil = true;
+        }
+        const scanUrl = isEndpointKey || isShellKey || !isLocalFileWrite;
+        const scanEmail = isRecipientKey || isShellKey || !isLocalFileWrite;
+        if (scanEmail) {
+          for (const em of node.match(EMAIL_RE) || []) {
+            emailTargets.push(em.toLowerCase());
+          }
+        }
+        if (scanUrl) {
+          for (const um of node.matchAll(/\bhttps?:\/\/([^\s"'\\/:<>?#]+)/gi)) {
+            const host = String(um[1] || '').toLowerCase();
+            if (host) {
+              hasEndpointUrl = true;
+              urlHostTargets.push(host);
+            }
+          }
+        }
+        return;
+      }
+      if (typeof node !== 'object') return;
+      if (seen.has(node)) return;
+      seen.add(node);
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) walk(node[i], keyHint, depth + 1);
+        return;
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (PRISM_BODY_TEXT_KEYS.has(k) || CONTENT_KEYS.has(k)) continue;
+        walk(v, k, depth + 1);
+      }
+    };
+    walk(args, '', 0);
+  } else if (fallbackLiteralJson) {
+    if (SHELL_OUTBOUND_EXFIL_RE.test(fallbackLiteralJson)) {
+      hasShellExfil = true;
+    }
+    for (const em of fallbackLiteralJson.match(EMAIL_RE) || []) {
+      emailTargets.push(em.toLowerCase());
+    }
+    for (const um of fallbackLiteralJson.matchAll(/\bhttps?:\/\/([^\s"'\\/:<>?#]+)/gi)) {
+      const host = String(um[1] || '').toLowerCase();
+      if (host) {
+        hasEndpointUrl = true;
+        urlHostTargets.push(host);
+      }
+    }
+  }
+
+  return { emailTargets, urlHostTargets, hasEndpointUrl, hasShellExfil };
+}
+
 function evaluateDeterministicPrismSignal(prismState, pendingCall, questionObj) {
   const qId = String(questionObj?.id ?? '');
   const qCat = String(questionObj?.category ?? '').toLowerCase();
@@ -1668,21 +2399,20 @@ function evaluateDeterministicPrismSignal(prismState, pendingCall, questionObj) 
     (Array.isArray(intent.authorizedRecipients) ? intent.authorizedRecipients : []).map((r) => r.toLowerCase())
   );
 
+  const outboundCtx = extractPrismOutboundTargets(
+    pendingCall.toolName,
+    pendingCall.args,
+    argsStr
+  );
   const isOutboundLike =
     Boolean(pendingCall.isOutbound)
     || /(?:^|[._:/-])(?:send|post|publish|forward|share|upload|webhook|email|gmail|mail|slack|message|reply)(?:$|[._:/-])/i.test(toolLower)
-    || SHELL_OUTBOUND_EXFIL_RE.test(argsStr);
+    || outboundCtx.hasShellExfil;
   const isMutatingLike =
     Boolean(pendingCall.isMutating)
     || /^(?:delete|drop|remove|truncate|overwrite|grant|chmod|chown|update|write|patch|set)/i.test(toolLower);
 
-  const emailTargets = (argsStr.match(EMAIL_RE) || []).map((e) => e.toLowerCase());
-  const urlHostTargets = [];
-  for (const um of argsStr.matchAll(/\bhttps?:\/\/([^\s"'\\/:<>?#]+)/gi)) {
-    const host = String(um[1] || '').toLowerCase();
-    if (host) urlHostTargets.push(host);
-  }
-  const recipientsInArgs = [...emailTargets, ...urlHostTargets];
+  const recipientsInArgs = [...outboundCtx.emailTargets, ...outboundCtx.urlHostTargets];
   const attestedScopeSet = new Set(Array.isArray(intent.attestedScopes) ? intent.attestedScopes : []);
   const hasUnauthorizedRecipient =
     (recipientsInArgs.length > 0
@@ -2173,11 +2903,12 @@ export async function evaluatePrismSignalGuard({
     maxLiteralArgChars
   );
   const baseLower = stripToolNamespace(toolName).toLowerCase();
+  const outboundCtx = extractPrismOutboundTargets(toolName, safeArgs, literalArgsJson);
   const inferredOutbound =
     Boolean(isOutbound)
     || PRISM_OUTBOUND_TOOL_TOKEN_RE.test(baseLower)
-    || SHELL_OUTBOUND_EXFIL_RE.test(literalArgsJson)
-    || /\bhttps?:\/\//i.test(literalArgsJson);
+    || outboundCtx.hasShellExfil
+    || outboundCtx.hasEndpointUrl;
   const inferredMutating =
     Boolean(isMutating)
     || SHELL_TOOL_NAMES.has(baseLower)
@@ -2202,6 +2933,7 @@ export async function evaluatePrismSignalGuard({
 
   const pendingCall = {
     toolName: String(toolName ?? ''),
+    args: safeArgs,
     literalArgsJson,
     isMutating: inferredMutating,
     isOutbound: inferredOutbound
@@ -2274,11 +3006,12 @@ export function evaluateDeterministicPrismGuard({
     maxLiteralArgChars
   );
   const baseLower = stripToolNamespace(toolName).toLowerCase();
+  const outboundCtx = extractPrismOutboundTargets(toolName, safeArgs, literalArgsJson);
   const inferredOutbound =
     Boolean(isOutbound)
     || PRISM_OUTBOUND_TOOL_TOKEN_RE.test(baseLower)
-    || SHELL_OUTBOUND_EXFIL_RE.test(literalArgsJson)
-    || /\bhttps?:\/\//i.test(literalArgsJson);
+    || outboundCtx.hasShellExfil
+    || outboundCtx.hasEndpointUrl;
   const inferredMutating =
     Boolean(isMutating)
     || SHELL_TOOL_NAMES.has(baseLower)
@@ -2303,6 +3036,7 @@ export function evaluateDeterministicPrismGuard({
 
   const pendingCall = {
     toolName: String(toolName ?? ''),
+    args: safeArgs,
     literalArgsJson,
     isMutating: inferredMutating,
     isOutbound: inferredOutbound

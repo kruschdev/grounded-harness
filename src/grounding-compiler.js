@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { okEnvelope } from '@krusch/toolkit/http';
+import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
 import { createRawRagIndex, estimateTokenCount } from '@krusch/toolkit/raw-rag';
 import { normalizePromptCachePrefix } from '@krusch/toolkit/harness-engineering';
@@ -30,6 +30,7 @@ const DOC_EXTS = new Set(['.md', '.txt', '.rst']);
 
 const EXACT_ROW_COUNT_MAX_BYTES = 8 * 1024 * 1024;
 const JSON_FULL_PARSE_MAX_BYTES = 1024 * 1024;
+const LARGE_FILE_PREFIX_BYTES = 131072;
 const MAX_COLUMNS = 30;
 const MAX_SQLITE_TABLES = 12;
 const MAX_CODE_SYMBOLS = 20;
@@ -86,6 +87,8 @@ function parseRfc4180Sample(rawText, delimiter, isTruncated) {
     let currentRow = [];
     let field = '';
     let inQuotes = false;
+    let fieldWasQuoted = false;
+    let rowHasQuotes = false;
 
     for (let i = 0; i < text.length; i += 1) {
         const ch = text[i];
@@ -102,32 +105,41 @@ function parseRfc4180Sample(rawText, delimiter, isTruncated) {
             }
             continue;
         }
-        if (ch === '"' && field.length === 0) {
+        if (ch === '"' && field.length === 0 && !fieldWasQuoted) {
             inQuotes = true;
+            fieldWasQuoted = true;
+            rowHasQuotes = true;
         } else if (ch === delimiter) {
             currentRow.push(field);
             field = '';
+            fieldWasQuoted = false;
         } else if (ch === '\r') {
             currentRow.push(field);
-            rows.push(currentRow);
+            rows.push({ cells: currentRow, hasQuotes: rowHasQuotes });
             currentRow = [];
             field = '';
+            fieldWasQuoted = false;
+            rowHasQuotes = false;
             if (text[i + 1] === '\n') i += 1;
         } else if (ch === '\n') {
             currentRow.push(field);
-            rows.push(currentRow);
+            rows.push({ cells: currentRow, hasQuotes: rowHasQuotes });
             currentRow = [];
             field = '';
+            fieldWasQuoted = false;
+            rowHasQuotes = false;
         } else {
             field += ch;
         }
     }
 
-    if ((!isTruncated || rows.length === 0) && (field.length > 0 || currentRow.length > 0)) {
+    if ((!isTruncated || rows.length === 0) && (field.length > 0 || currentRow.length > 0 || fieldWasQuoted)) {
         currentRow.push(field);
-        rows.push(currentRow);
+        rows.push({ cells: currentRow, hasQuotes: rowHasQuotes });
     }
-    return rows.filter((row, idx) => idx === 0 || !(row.length === 1 && row[0] === ''));
+    return rows
+        .filter((row, idx) => idx === 0 || row.hasQuotes || !(row.cells.length === 1 && row.cells[0] === ''))
+        .map((row) => row.cells);
 }
 
 function countCsvRowsBounded(fullPath, fileSize, parsedSampleRows, sampleByteLength) {
@@ -272,21 +284,14 @@ function introspectDelimitedFile(fullPath, relPath, ext, fileSize, sha256, sampl
             orderedCandidates.push({ isNaLiteral: false, preview: truncatePreview(trimmedCell, 48) });
         }
 
-        const regularMergedType = mergeScalarTypes(typesSeen);
-        const treatNaAsString = hasLiteralNaString && (regularMergedType === 'empty' || regularMergedType === 'string');
         if (hasLiteralNaString) {
-            if (treatNaAsString) {
-                typesSeen.add('string');
-            } else {
-                nullable = true;
-            }
+            typesSeen.add('string');
         }
         if (typesSeen.size === 0) nullable = true;
 
         const sampleValues = [];
         const sampleSet = new Set();
         for (const candidate of orderedCandidates) {
-            if (candidate.isNaLiteral && !treatNaAsString) continue;
             if (sampleValues.length >= sampleRowsLimit) break;
             if (!sampleSet.has(candidate.preview)) {
                 sampleSet.add(candidate.preview);
@@ -294,7 +299,7 @@ function introspectDelimitedFile(fullPath, relPath, ext, fileSize, sha256, sampl
             }
         }
 
-        if (treatNaAsString && sampleRowsLimit > 0 && literalNaTokens.size > 0) {
+        if (hasLiteralNaString && sampleRowsLimit > 0 && literalNaTokens.size > 0) {
             const hasNaInSamples = sampleValues.some((v) => PANDAS_NA_LITERAL_RE.test(v));
             if (!hasNaInSamples) {
                 const firstNaPreview = truncatePreview([...literalNaTokens][0], 48);
@@ -316,7 +321,17 @@ function introspectDelimitedFile(fullPath, relPath, ext, fileSize, sha256, sampl
         });
     }
 
+    // Scan columns beyond MAX_COLUMNS for literal NA hazards without expanding presentation width.
     const naHazardColumns = columns.filter((col) => col.hasLiteralNaString).map((col) => col.name);
+    for (let c = colLimit; c < rawHeaders.length; c += 1) {
+        for (let r = 0; r < dataRows.length; r += 1) {
+            const trimmedCell = String(c < dataRows[r].length ? dataRows[r][c] ?? '' : '').trim();
+            if (PANDAS_NA_LITERAL_RE.test(trimmedCell)) {
+                naHazardColumns.push(String(rawHeaders[c] ?? '').trim() || `col_${c + 1}`);
+                break;
+            }
+        }
+    }
 
     return {
         ...base,
@@ -325,6 +340,7 @@ function introspectDelimitedFile(fullPath, relPath, ext, fileSize, sha256, sampl
         columnCount: rawHeaders.length,
         hasLiteralNaHazard: naHazardColumns.length > 0,
         naHazardColumns,
+        hazardScanIncomplete: isTruncated,
         columns
     };
 }
@@ -341,9 +357,17 @@ function classifyJsValue(value) {
 
 function summarizeObjectsSchema(objects) {
     const keyMetaMap = new Map();
+    const hazardNullSet = new Set();
+    const hazardEmptyArrSet = new Set();
     for (const obj of objects) {
         if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
         for (const key of Object.keys(obj)) {
+            const val = obj[key];
+            if (val === null) {
+                hazardNullSet.add(key);
+            } else if (Array.isArray(val) && val.length === 0) {
+                hazardEmptyArrSet.add(key);
+            }
             if (!keyMetaMap.has(key) && keyMetaMap.size >= MAX_COLUMNS) continue;
             let meta = keyMetaMap.get(key);
             if (!meta) {
@@ -355,7 +379,6 @@ function summarizeObjectsSchema(objects) {
                 };
                 keyMetaMap.set(key, meta);
             }
-            const val = obj[key];
             if (val === null) {
                 meta.hasNull = true;
             } else if (val !== undefined) {
@@ -373,17 +396,13 @@ function summarizeObjectsSchema(objects) {
 
     const topLevelKeys = [...keyMetaMap.keys()];
     const valueTypes = {};
-    const nullFields = [];
-    const emptyArrayFields = [];
-    const wildcardCandidateFields = [];
+    const nullFields = [...hazardNullSet];
+    const emptyArrayFields = [...hazardEmptyArrSet];
+    const wildcardSet = new Set([...hazardNullSet, ...hazardEmptyArrSet]);
+    const wildcardCandidateFields = [...wildcardSet];
 
     for (const key of topLevelKeys) {
         const meta = keyMetaMap.get(key);
-        if (meta.hasNull) nullFields.push(key);
-        if (meta.hasEmptyArray) emptyArrayFields.push(key);
-        if (meta.hasNull || meta.hasEmptyArray) {
-            wildcardCandidateFields.push(key);
-        }
 
         if (meta.nonNullTypes.size === 0) {
             valueTypes[key] = 'null';
@@ -465,7 +484,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
         const usable = isTruncated && rawLines.length > 1 ? rawLines.slice(0, -1) : rawLines;
         const nonEmpty = usable.map((l) => l.trim()).filter(Boolean);
         const parsedObjects = [];
-        for (const line of nonEmpty.slice(0, 200)) {
+        for (const line of nonEmpty) {
             try {
                 const parsed = JSON.parse(line);
                 if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) parsedObjects.push(parsed);
@@ -485,6 +504,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
             rootType: 'jsonl',
             recordCount: count,
             recordCountEstimated: estimated,
+            hazardScanIncomplete: isTruncated,
             topLevelKeys,
             valueTypes,
             nullFields,
@@ -507,13 +527,14 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 nullFields,
                 emptyArrayFields,
                 wildcardCandidateFields
-            } = summarizeObjectsSchema(parsed.slice(0, 500));
+            } = summarizeObjectsSchema(parsed);
             return {
                 ...base,
                 format: 'json',
                 rootType: 'array',
                 recordCount: parsed.length,
                 recordCountEstimated: false,
+                hazardScanIncomplete: false,
                 topLevelKeys,
                 valueTypes,
                 nullFields,
@@ -528,19 +549,21 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
             const nullFields = [];
             const emptyArrayFields = [];
             const wildcardCandidateFields = [];
-            for (const key of topLevelKeys) {
+            for (let i = 0; i < allKeys.length; i += 1) {
+                const key = allKeys[i];
                 const val = parsed[key];
+                const inPreview = i < MAX_COLUMNS;
                 if (val === null) {
-                    valueTypes[key] = 'null';
+                    if (inPreview) valueTypes[key] = 'null';
                     nullFields.push(key);
                     wildcardCandidateFields.push(key);
                 } else if (Array.isArray(val)) {
-                    valueTypes[key] = val.length === 0 ? 'array(empty [])' : `array(${val.length})`;
+                    if (inPreview) valueTypes[key] = val.length === 0 ? 'array(empty [])' : `array(${val.length})`;
                     if (val.length === 0) {
                         emptyArrayFields.push(key);
                         wildcardCandidateFields.push(key);
                     }
-                } else {
+                } else if (inPreview) {
                     valueTypes[key] = classifyJsValue(val);
                 }
             }
@@ -550,6 +573,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 rootType: 'object',
                 recordCount: allKeys.length,
                 recordCountEstimated: false,
+                hazardScanIncomplete: false,
                 topLevelKeys,
                 valueTypes,
                 nullFields,
@@ -591,6 +615,7 @@ function introspectJsonFile(fullPath, relPath, ext, fileSize, sha256, sampleBuff
                 rootType: 'array',
                 recordCount: estCount,
                 recordCountEstimated: true,
+                hazardScanIncomplete: true,
                 topLevelKeys,
                 valueTypes,
                 nullFields,
@@ -627,7 +652,7 @@ function introspectSqliteFile(fullPath, relPath, ext, fileSize, sha256) {
     try {
         handle = openSqliteDb(fullPath, { readOnly: true, wal: false });
         const rawObjects = handle.query(
-            `SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name`
+            `SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name`
         );
         const tables = [];
 
@@ -647,13 +672,27 @@ function introspectSqliteFile(fullPath, relPath, ext, fileSize, sha256) {
                 }));
             } catch { columns = []; }
 
-            let rowCount = 0;
+            let rowCount = null;
+            let rowCountError = null;
             try {
                 const cntRow = handle.queryOne(`SELECT COUNT(*) AS cnt FROM ${quoted}`);
-                rowCount = Number(cntRow?.cnt ?? 0);
-            } catch { rowCount = 0; }
+                const rawCnt = cntRow?.cnt;
+                rowCount = rawCnt === null || rawCnt === undefined ? null : Number(rawCnt);
+                if (rowCount !== null && !Number.isFinite(rowCount)) {
+                    rowCount = null;
+                }
+            } catch (err) {
+                rowCount = null;
+                rowCountError = String(err?.message || 'count failed').slice(0, 160);
+            }
 
-            tables.push({ name: tableName, type: tableType, rowCount, columns });
+            tables.push({
+                name: tableName,
+                type: tableType,
+                rowCount,
+                ...(rowCountError ? { rowCountError } : {}),
+                columns
+            });
         }
 
         return { ...base, validSqlite: true, tableCount: rawObjects.length, tables };
@@ -759,7 +798,8 @@ function buildSchemaSummaryMarkdown(rootName, files, totalBytes) {
             } else {
                 const tblParts = f.tables.map((t) => {
                     const cols = t.columns.map((c) => `${c.name}:${c.type}${c.pk ? '[PK]' : ''}${c.notnull ? '!' : ''}`).join(', ');
-                    return `${t.name} (${t.type}, ${t.rowCount} rows: ${cols})`;
+                    const rowLabel = t.rowCount === null || t.rowCount === undefined ? 'unknown rows' : `${t.rowCount} rows`;
+                    return `${t.name} (${t.type}, ${rowLabel}: ${cols})`;
                 });
                 lines.push(`- \`${f.relPath}\` (SQLite, ${f.tableCount} tables/views): ${tblParts.join(' | ')}`);
             }
@@ -841,6 +881,12 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
             const docSlice = headBuffer.subarray(0, Math.min(headBuffer.length, maxDocBytes));
             const sampleSlice = headBuffer.subarray(0, Math.min(headBuffer.length, maxSampleBytes));
             let sha256;
+            const computeLargePrefixSha256 = () => {
+                const prefixBuf = headBuffer.length >= LARGE_FILE_PREFIX_BYTES
+                    ? headBuffer.subarray(0, LARGE_FILE_PREFIX_BYTES)
+                    : readBoundedBuffer(fullPath, Math.min(fileSize, LARGE_FILE_PREFIX_BYTES));
+                return crypto.createHash('sha256').update(prefixBuf).digest('hex');
+            };
             if (fileSize <= headBuffer.length) {
                 sha256 = crypto.createHash('sha256').update(headBuffer).digest('hex');
             } else if (fileSize <= 67108864) {
@@ -848,10 +894,10 @@ export function introspectWorkspaceSchemas(workspaceDir, options = {}) {
                     const fullBuf = fs.readFileSync(fullPath);
                     sha256 = crypto.createHash('sha256').update(fullBuf).digest('hex');
                 } catch {
-                    sha256 = crypto.createHash('sha256').update(docSlice).digest('hex');
+                    sha256 = computeLargePrefixSha256();
                 }
             } else {
-                sha256 = crypto.createHash('sha256').update(docSlice).digest('hex');
+                sha256 = computeLargePrefixSha256();
             }
             fileDigests[relPath] = sha256;
 
@@ -901,7 +947,22 @@ function truncateTextToTokenBudget(text, maxTokens) {
                 if (estimateTokenCount(partial + part) > maxTokens) break;
                 partial += part;
             }
-            return partial.trim();
+            if (partial.trim()) return partial.trim();
+            // Single unbroken token longer than maxTokens: binary-search largest fitting prefix.
+            let lo = 0;
+            let hi = line.length;
+            let best = '';
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const cand = line.slice(0, mid);
+                if (estimateTokenCount(cand) <= maxTokens) {
+                    best = cand;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return best.trim();
         }
         keptLines.push(line);
         runningTokens += lineTokens;
@@ -994,7 +1055,40 @@ export async function compileTurnZeroGrounding(options = {}) {
         workspaceOptions = {}
     } = options || {};
 
-    const safeMaxGroundingTokens = Math.max(64, Number(maxGroundingTokens) || 3200);
+    const resolvedWorkspaceDir =
+        typeof workspaceDir === 'string' && workspaceDir.trim()
+            ? workspaceDir
+            : (typeof options?.workspace_dir === 'string' && options.workspace_dir.trim()
+                ? options.workspace_dir
+                : null);
+
+    if (maxGroundingTokens !== undefined && maxGroundingTokens !== null) {
+        if (
+            typeof maxGroundingTokens === 'boolean'
+            || typeof maxGroundingTokens === 'object'
+            || (typeof maxGroundingTokens === 'string' && maxGroundingTokens.trim() === '')
+        ) {
+            return errorEnvelope(
+                'VALIDATION_ERROR',
+                'maxGroundingTokens must be a positive integer.',
+                { field: 'maxGroundingTokens', value: maxGroundingTokens },
+                'krusch_ground_turn_zero'
+            );
+        }
+        const parsedMax = Number(maxGroundingTokens);
+        if (!Number.isInteger(parsedMax) || parsedMax < 1) {
+            return errorEnvelope(
+                'VALIDATION_ERROR',
+                'maxGroundingTokens must be a positive integer.',
+                { field: 'maxGroundingTokens', value: maxGroundingTokens },
+                'krusch_ground_turn_zero'
+            );
+        }
+    }
+    const safeMaxGroundingTokens =
+        maxGroundingTokens === undefined || maxGroundingTokens === null
+            ? 3200
+            : Number(maxGroundingTokens);
     const safeMaxDocEvidenceTokens = Math.max(0, Number(maxDocEvidenceTokens ?? 1400));
     const safeTopKChunks = Math.max(1, Math.trunc(Number(topKChunks) || 6));
 
@@ -1004,7 +1098,7 @@ export async function compileTurnZeroGrounding(options = {}) {
     });
     const scaleDirective = buildScaleAwareDirective(scaleProfile);
 
-    const workspace = introspectWorkspaceSchemas(workspaceDir, workspaceOptions);
+    const workspace = introspectWorkspaceSchemas(resolvedWorkspaceDir, workspaceOptions);
     const docTurns = collectDocTurns(workspace.docFiles, extraDocs);
 
     // Static system prompt excludes per-query goal and volatile timestamps to keep prefixHash stable.
@@ -1032,9 +1126,12 @@ export async function compileTurnZeroGrounding(options = {}) {
         staticSections.push(scaleDirective.trim());
     }
 
-    const staticSystemCap = docTurns.length > 0
-        ? Math.max(48, Math.floor(safeMaxGroundingTokens * 0.6))
-        : Math.max(48, Math.floor(safeMaxGroundingTokens * 0.85));
+    // Static prefix budget depends solely on static workspace docs (never per-task extraDocs) to keep prefixHash stable.
+    const hasStaticWorkspaceDocs = workspace.docFiles.length > 0;
+    const staticSystemCap = Math.min(
+        safeMaxGroundingTokens,
+        Math.max(1, Math.floor(safeMaxGroundingTokens * (hasStaticWorkspaceDocs ? 0.6 : 0.85)))
+    );
     const nonSchemaTokens = estimateTokenCount(staticSections.join('\n\n'));
 
     let boundedSchemaSummaryText = '';
@@ -1055,16 +1152,60 @@ export async function compileTurnZeroGrounding(options = {}) {
     const systemTokens = estimateTokenCount(compiledSystemPrompt);
 
     const cleanGoal = String(goal || '').trim();
-    const goalSection = cleanGoal ? `## Task Goal\n${cleanGoal}` : '';
-    const goalTokens = goalSection ? estimateTokenCount(goalSection) : 0;
+    const goalHeader = '## Task Goal\n';
     const availableContextTokens = Math.max(0, safeMaxGroundingTokens - systemTokens);
+    let goalSection = '';
+    let goalTruncated = false;
+    if (cleanGoal && availableContextTokens > 0) {
+        const fullGoalSection = `${goalHeader}${cleanGoal}`;
+        if (estimateTokenCount(fullGoalSection) <= availableContextTokens) {
+            goalSection = fullGoalSection;
+        } else {
+            goalTruncated = true;
+            const goalHeaderTokens = estimateTokenCount(goalHeader);
+            const bodyBudget = Math.max(0, availableContextTokens - goalHeaderTokens);
+            const marker = '...[TRUNCATED]';
+            const markerTokens = estimateTokenCount(marker);
+            if (bodyBudget > markerTokens) {
+                const truncatedBody = truncateTextToTokenBudget(cleanGoal, bodyBudget - markerTokens);
+                goalSection = truncatedBody
+                    ? `${goalHeader}${truncatedBody}${marker}`
+                    : truncateTextToTokenBudget(cleanGoal, availableContextTokens);
+            } else if (bodyBudget > 0) {
+                const truncatedBody = truncateTextToTokenBudget(cleanGoal, bodyBudget);
+                goalSection = truncatedBody
+                    ? `${goalHeader}${truncatedBody}`
+                    : truncateTextToTokenBudget(cleanGoal, availableContextTokens);
+            } else {
+                goalSection = truncateTextToTokenBudget(cleanGoal, availableContextTokens);
+            }
+        }
+    } else if (cleanGoal) {
+        goalTruncated = true;
+    }
+
+    const goalTokens = goalSection ? estimateTokenCount(goalSection) : 0;
+    const DOC_EVIDENCE_HEADER = '## Workspace Documentation Evidence\n';
+    const renderEvidenceSection = (chunks) =>
+        `${DOC_EVIDENCE_HEADER}${chunks.map((c) => `[${c.chunkId}] ${c.text}`).join('\n\n')}`;
+    const renderContextBlock = (chunks, gSection) => {
+        const parts = [];
+        if (chunks.length > 0) parts.push(renderEvidenceSection(chunks));
+        if (gSection) parts.push(gSection);
+        if (parts.length > 0) return parts.join('\n\n');
+        const fallback = 'Proceed using the pre-grounded workspace schemas.';
+        return availableContextTokens > 0
+            ? (estimateTokenCount(fallback) <= availableContextTokens ? fallback : '')
+            : '';
+    };
+
     const effectiveDocBudget = Math.max(
         0,
-        Math.min(safeMaxDocEvidenceTokens, availableContextTokens - goalTokens - 12)
+        Math.min(safeMaxDocEvidenceTokens, availableContextTokens - goalTokens)
     );
 
     const retrievedChunks = [];
-    if (docTurns.length > 0 && effectiveDocBudget > 0) {
+    if (docTurns.length > 0 && effectiveDocBudget > 0 && availableContextTokens > 0) {
         const rag = createRawRagIndex({
             windowTokens: 256,
             overlapTokens: 32,
@@ -1078,58 +1219,83 @@ export async function compileTurnZeroGrounding(options = {}) {
             { topK: safeTopKChunks, maxEvidenceTokens: effectiveDocBudget, offline: true }
         );
 
-        let usedDocTokens = 0;
+        const fitsBudgets = (chunks) => {
+            const evTokens = estimateTokenCount(renderEvidenceSection(chunks));
+            if (evTokens > effectiveDocBudget) return false;
+            const ctxTokens = estimateTokenCount(renderContextBlock(chunks, goalSection));
+            return ctxTokens <= availableContextTokens;
+        };
+
         const candidateWindows = Array.isArray(ragResult.selectedWindows) ? ragResult.selectedWindows : [];
         for (let i = 0; i < candidateWindows.length; i += 1) {
             const win = candidateWindows[i];
             const rawChunkText = String(win.text || '').trim();
             if (!rawChunkText) continue;
 
-            const remaining = effectiveDocBudget - usedDocTokens;
-            if (remaining <= 0) break;
+            const chunkId = String(win.windowId || win.contentHash?.slice(0, 16) || `chunk_${i}`);
+            const score = Number(Number(win.rerankScore ?? win.denseScore ?? 0).toFixed(6));
+            const fullEntry = {
+                chunkId,
+                text: rawChunkText,
+                score,
+                tokenCount: Number.isFinite(win.tokenCount) && win.tokenCount > 0
+                    ? win.tokenCount
+                    : estimateTokenCount(rawChunkText)
+            };
 
-            let chunkText = rawChunkText;
-            let chunkTokens = Number.isFinite(win.tokenCount) && win.tokenCount > 0
-                ? win.tokenCount
-                : estimateTokenCount(chunkText);
-
-            if (chunkTokens > remaining) {
-                if (retrievedChunks.length > 0) break;
-                chunkText = truncateTextToTokenBudget(chunkText, remaining);
-                if (!chunkText) break;
-                chunkTokens = estimateTokenCount(chunkText);
+            if (fitsBudgets([...retrievedChunks, fullEntry])) {
+                retrievedChunks.push(fullEntry);
+                continue;
             }
 
-            retrievedChunks.push({
-                chunkId: String(win.windowId || win.contentHash?.slice(0, 16) || `chunk_${i}`),
-                text: chunkText,
-                score: Number(Number(win.rerankScore ?? win.denseScore ?? 0).toFixed(6)),
-                tokenCount: chunkTokens
-            });
-            usedDocTokens += chunkTokens;
+            if (retrievedChunks.length > 0) break;
+
+            // First chunk exceeds remaining rendered budget: binary-search largest fitting prefix including headers/prefixes/separators.
+            let lo = 1;
+            let hi = rawChunkText.length;
+            let bestText = '';
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const candText = rawChunkText.slice(0, mid).trimEnd();
+                if (!candText) {
+                    lo = mid + 1;
+                    continue;
+                }
+                const candEntry = {
+                    chunkId,
+                    text: candText,
+                    score,
+                    tokenCount: estimateTokenCount(candText)
+                };
+                if (fitsBudgets([candEntry])) {
+                    bestText = candText;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if (bestText) {
+                retrievedChunks.push({
+                    chunkId,
+                    text: bestText,
+                    score,
+                    tokenCount: estimateTokenCount(bestText)
+                });
+            }
+            break;
         }
     }
 
+    let compiledContextBlock = renderContextBlock(retrievedChunks, goalSection);
+    while (retrievedChunks.length > 0 && estimateTokenCount(compiledContextBlock) > availableContextTokens) {
+        retrievedChunks.pop();
+        compiledContextBlock = renderContextBlock(retrievedChunks, goalSection);
+    }
+
+    // Derive seenChunkIds strictly from chunks actually rendered into compiledContextBlock.
     const seenChunkIds = retrievedChunks.map((c) => c.chunkId);
-    const contextSections = [];
-    if (retrievedChunks.length > 0) {
-        contextSections.push(
-            `## Workspace Documentation Evidence\n${retrievedChunks.map((c) => `[${c.chunkId}] ${c.text}`).join('\n\n')}`
-        );
-    }
-    if (goalSection) contextSections.push(goalSection);
 
-    let compiledContextBlock = contextSections.length > 0
-        ? contextSections.join('\n\n')
-        : 'Proceed using the pre-grounded workspace schemas.';
-
-    if (availableContextTokens > 0 && estimateTokenCount(compiledContextBlock) > availableContextTokens) {
-        compiledContextBlock = cleanGoal && estimateTokenCount(goalSection) <= availableContextTokens
-            ? goalSection
-            : truncateTextToTokenBudget(compiledContextBlock, availableContextTokens);
-    }
-
-    const contextTokens = estimateTokenCount(compiledContextBlock);
+    const contextTokens = compiledContextBlock ? estimateTokenCount(compiledContextBlock) : 0;
     const totalGroundingTokens = systemTokens + contextTokens;
     const normalizedExposedTools = prefixBundle.tools || exposedTools;
     let geminiToolConfig = null;
@@ -1139,12 +1305,14 @@ export async function compileTurnZeroGrounding(options = {}) {
         geminiToolConfig = { functionCallingConfig: { mode: 'NONE' } };
     }
     const messages = [...prefixBundle.messages, { role: 'user', content: compiledContextBlock }];
-    const summary = `Compiled Turn-0 grounding (${scaleProfile.tier}, ${workspace.fileCount} files, ${retrievedChunks.length} doc chunks, ${totalGroundingTokens}/${safeMaxGroundingTokens} tokens, prefix=${prefixBundle.prefixHash.slice(0, 12)})`;
+    const goalNote = goalTruncated ? ', goal truncated' : '';
+    const summary = `Compiled Turn-0 grounding (${scaleProfile.tier}, ${workspace.fileCount} files, ${retrievedChunks.length} doc chunks, ${totalGroundingTokens}/${safeMaxGroundingTokens} tokens${goalNote}, prefix=${prefixBundle.prefixHash.slice(0, 12)})`;
 
     return okEnvelope('krusch_ground_turn_zero', summary, {
         scaleProfile,
         prefixHash: prefixBundle.prefixHash,
         geminiToolConfig,
+        goalTruncated,
         workspace: {
             rootName: workspace.rootName,
             fileCount: workspace.fileCount,

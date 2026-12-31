@@ -216,12 +216,32 @@ export const cli = (() => {
         'max-tokens': { type: 'string', default: '3200' }
       },
       run: async ({ values, io }) => {
+        const rawMaxTokens = String(values['max-tokens'] ?? '').trim();
+        const parsedMaxTokens = rawMaxTokens === '' ? Number.NaN : Number(rawMaxTokens);
+        if (!Number.isInteger(parsedMaxTokens) || parsedMaxTokens < 1) {
+          const errEnv = errorEnvelope(
+            'VALIDATION_ERROR',
+            '--max-tokens must be a positive integer.',
+            { field: 'max-tokens', value: values['max-tokens'] },
+            'krusch_ground_turn_zero'
+          );
+          if (!values.json) {
+            io.stderr(errEnv.error.message);
+          }
+          return errEnv;
+        }
         const res = await compileTurnZeroGrounding({
           workspaceDir: path.resolve(values.dir || '.'),
           goal: values.goal || '',
           model: values.model || '',
-          maxGroundingTokens: Number(values['max-tokens']) || 3200
+          maxGroundingTokens: parsedMaxTokens
         });
+        if (!res.ok) {
+          if (!values.json) {
+            io.stderr(res.error?.message || 'Grounding failed');
+          }
+          return res;
+        }
         if (!values.json) {
           io.stdout(res.summary);
           io.stdout(`  Scale Tier:  ${res.data.scaleProfile.tier}`);
@@ -482,7 +502,7 @@ export const cli = (() => {
           Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535
             ? parsedPort
             : config.port;
-        const logger = setupLogging(config.serviceName, { logDir: config.logDir });
+        const logger = setupLogging(config.serviceName, { logDir: config.logDir, console: !values.json });
         const { server, close } = buildServer({
           dbPath: values['db-path'] || config.dbPath,
           logger
@@ -500,7 +520,9 @@ export const cli = (() => {
             if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
               actualPort = addr.port;
             }
-            io.stdout(`${config.serviceName} listening on ${listenHost}:${actualPort}`);
+            if (!values.json) {
+              io.stdout(`${config.serviceName} listening on ${listenHost}:${actualPort}`);
+            }
             resolve();
           });
         });

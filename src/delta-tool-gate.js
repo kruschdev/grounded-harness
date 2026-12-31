@@ -258,6 +258,14 @@ function toGeminiFunctionObject(tool, {
   return decl;
 }
 
+export const DEFAULT_CLIENT_SEARCH_NAME = 'search_tool_registry';
+const BUILTIN_CLIENT_SEARCH_NAMES = Object.freeze([
+  DEFAULT_CLIENT_SEARCH_NAME,
+  'tool_search',
+  'search_tools',
+  'resolve_client_tool_search'
+]);
+
 export function buildGeminiInteractionsTools(tools = [], options = {}) {
   const safeTools = deduplicateToolsByName(tools);
   const safeOpts = options && typeof options === 'object' ? options : {};
@@ -324,7 +332,7 @@ export function buildGeminiInteractionsTools(tools = [], options = {}) {
 
   const clientSearchName = typeof safeOpts.clientSearchName === 'string' && safeOpts.clientSearchName.trim()
     ? safeOpts.clientSearchName.trim()
-    : 'search_tool_registry';
+    : DEFAULT_CLIENT_SEARCH_NAME;
 
   function resolveClientSearchResult(callStepOrArgs = {}) {
     const isStepEnvelope = Boolean(
@@ -345,7 +353,9 @@ export function buildGeminiInteractionsTools(tools = [], options = {}) {
       ? Math.floor(safeArgs.limit)
       : searchTopK;
 
-    const searchPoolLimit = requestedNamespace ? Math.max(limit * 4, safeTools.length) : limit * 2;
+    const searchPoolLimit = (requestedNamespace || safeArgs.includePinned !== true)
+      ? Math.max(limit * 4, safeTools.length)
+      : limit * 2;
     const searchOut = bm25Bridge.search(query, searchPoolLimit);
     const candidates = Array.isArray(searchOut?.data?.matches) ? searchOut.data.matches : [];
 
@@ -523,12 +533,59 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       .filter(Boolean)
   );
   const forceFnCallSignature = safeOpts.requireFunctionCallSignature === true;
+  const clientSearchNames = new Set(BUILTIN_CLIENT_SEARCH_NAMES);
+  if (typeof safeOpts.clientSearchName === 'string' && safeOpts.clientSearchName.trim()) {
+    clientSearchNames.add(safeOpts.clientSearchName.trim());
+  }
+  if (Array.isArray(safeOpts.clientSearchNames)) {
+    for (const rawName of safeOpts.clientSearchNames) {
+      const clean = String(rawName ?? '').trim();
+      if (clean) clientSearchNames.add(clean);
+    }
+  }
 
   const defects = [];
-  const loadedSet = new Set();
+  const loadedFunctions = new Set();
+  const loadedMcpTools = new Set();
+  const loadedMcpServers = new Set();
+  const loadedToolNames = new Set();
   const seenSearchCallIds = new Set();
   const pendingSearchCalls = new Map();
   let seenThoughtInTurn = false;
+
+  const recordLoadedSchemaEntry = (entry, allowMcp = true) => {
+    if (!entry || typeof entry !== 'object') return;
+    const entryType = String(entry.type ?? '').trim().toLowerCase();
+    const rawName = extractToolIdentifier(entry);
+    const serverName = String(entry.server_name ?? entry.serverName ?? '').trim();
+
+    if (entryType === 'mcp_server') {
+      if (allowMcp && rawName) {
+        loadedMcpServers.add(rawName);
+        loadedToolNames.add(rawName);
+      }
+      return;
+    }
+
+    if (allowMcp && (entryType === 'mcp_server_tool' || entryType === 'mcp_tool' || serverName)) {
+      if (serverName && rawName) {
+        const qualified = rawName.startsWith(`${serverName}:`) ? rawName : `${serverName}:${rawName}`;
+        loadedMcpTools.add(qualified);
+        loadedToolNames.add(qualified);
+      } else if (rawName && rawName.includes(':')) {
+        loadedMcpTools.add(rawName);
+        loadedToolNames.add(rawName);
+      }
+      return;
+    }
+
+    if (entryType === 'function' || (!entryType && rawName)) {
+      if (rawName) {
+        loadedFunctions.add(rawName);
+        loadedToolNames.add(rawName);
+      }
+    }
+  };
 
   for (let idx = 0; idx < safeSteps.length; idx += 1) {
     const step = safeSteps[idx];
@@ -581,20 +638,18 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
       }
       const loadedEntries = Array.isArray(step.result) ? step.result : [];
       for (const entry of loadedEntries) {
-        const loadedName = extractToolIdentifier(entry);
-        if (loadedName) loadedSet.add(loadedName);
+        recordLoadedSchemaEntry(entry, true);
       }
     } else if (stepType === 'function_call' || stepType === 'function_result') {
       const fnName = String(step.name ?? '').trim();
-      if (stepType === 'function_result' && (fnName === 'tool_search' || fnName === 'search_tools' || fnName === 'resolve_client_tool_search')) {
+      if (stepType === 'function_result' && clientSearchNames.has(fnName)) {
         const loadedEntries = Array.isArray(step.result) ? step.result : [];
         for (const entry of loadedEntries) {
           if (entry && typeof entry === 'object' && entry.type === 'function') {
-            const loadedName = extractToolIdentifier(entry);
-            if (loadedName) loadedSet.add(loadedName);
+            recordLoadedSchemaEntry(entry, false);
           }
         }
-      } else if (fnName && deferredSet.has(fnName) && !loadedSet.has(fnName)) {
+      } else if (fnName && deferredSet.has(fnName) && !loadedFunctions.has(fnName)) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,
@@ -612,7 +667,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
         (qualifiedName && deferredSet.has(qualifiedName)) ||
         (fnName && deferredSet.has(fnName))
       );
-      if (requiresSearch && !loadedSet.has(qualifiedName) && !loadedSet.has(fnName)) {
+      if (requiresSearch && (!qualifiedName || !loadedMcpTools.has(qualifiedName))) {
         defects.push({
           code: 'MISSING_CIRCULATED_TOOL_CONTEXT',
           stepIndex: idx,
@@ -636,7 +691,7 @@ export function validateGeminiStatelessToolHistory(steps = [], options = {}) {
 
   return {
     valid: defects.length === 0,
-    loadedToolNames: Array.from(loadedSet),
+    loadedToolNames: Array.from(loadedToolNames),
     defects
   };
 }

@@ -1,0 +1,633 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { openSqliteDb } from '@krusch/toolkit/sqlite';
+import { estimateTokenCount } from '@krusch/toolkit/raw-rag';
+import {
+  SCALE_TIERS,
+  createComponentEcosystemRegistry,
+  buildGeminiInteractionsTools,
+  validateGeminiStatelessToolHistory,
+  introspectWorkspaceSchemas,
+  compileTurnZeroGrounding,
+  evaluateSourceFingerprintDrift,
+  createGroundedHarness
+} from '../src/index.js';
+import { buildServer } from '../src/server.js';
+import { cli } from '../bin/krusch-grounded-harness.js';
+
+const BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/krusch-grounded-harness.js');
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krusch-gh-l3-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+}
+
+describe('Dual Audit Round 1 — Lens 3 P0/P1 regressions', () => {
+  test('P0-1: component configuration IDs use canonical JSON tuple and never collide on "+"', () => {
+    const db = openSqliteDb(':memory:');
+    try {
+      const reg = createComponentEcosystemRegistry({ db, seedDefaults: false });
+      reg.registerComponent({ componentId: 'a', slot: 's1', label: 'A', config: { kA: 1 } });
+      reg.registerComponent({ componentId: 'b', slot: 's2', label: 'B', config: { kB: 2 } });
+      reg.registerComponent({ componentId: 'a+b', slot: 's3', label: 'AB', config: { kAB: 3 } });
+
+      const c1 = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        requestedComponents: ['a', 'b'],
+        reuseVerified: false
+      });
+      const c2 = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        taskTrait: 'coding_default',
+        requestedComponents: ['a+b'],
+        reuseVerified: false
+      });
+
+      assert.notEqual(c1.configId, c2.configId);
+      assert.deepEqual(JSON.parse(c1.configId), ['mid_model', 'coding_default', ['a', 'b']]);
+      assert.deepEqual(JSON.parse(c2.configId), ['mid_model', 'coding_default', ['a+b']]);
+
+      const t1a = reg.recordTrialEvaluation({
+        configId: c1.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        selectedComponents: c1.selectedComponents,
+        mergedSpec: c1.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 3
+      });
+      const t2a = reg.recordTrialEvaluation({
+        configId: c2.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        selectedComponents: c2.selectedComponents,
+        mergedSpec: c2.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 3
+      });
+      const t1b = reg.recordTrialEvaluation({
+        configId: c1.configId,
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        selectedComponents: c1.selectedComponents,
+        mergedSpec: c1.mergedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 3
+      });
+
+      assert.equal(t1a.trialsRun, 1);
+      assert.equal(t2a.trialsRun, 1);
+      assert.equal(t1b.trialsRun, 2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('P0-2: deferred MCP schemas are strictly scoped by type, server identity, and tool name', () => {
+    const crossServer = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's1', signature: 'sig_call_1' },
+        {
+          type: 'tool_search_result',
+          call_id: 's1',
+          signature: 'sig_res_1',
+          result: [{ type: 'mcp_server_tool', server_name: 'billing', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'billing', name: 'lookup' },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['billing', 'travel'] }
+    );
+    assert.equal(crossServer.valid, false);
+    assert.equal(crossServer.defects.length, 1);
+    assert.equal(crossServer.defects[0].code, 'MISSING_CIRCULATED_TOOL_CONTEXT');
+    assert.equal(crossServer.defects[0].toolName, 'travel:lookup');
+
+    const localFnVsMcp = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's2', signature: 'sig_call_2' },
+        {
+          type: 'tool_search_result',
+          call_id: 's2',
+          signature: 'sig_res_2',
+          result: [{ type: 'function', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel'] }
+    );
+    assert.equal(localFnVsMcp.valid, false);
+    assert.equal(localFnVsMcp.defects[0].toolName, 'travel:lookup');
+
+    const fnNamedLikeQualified = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's3', signature: 'sig_call_3' },
+        {
+          type: 'tool_search_result',
+          call_id: 's3',
+          signature: 'sig_res_3',
+          result: [{ type: 'function', name: 'travel:lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel'] }
+    );
+    assert.equal(fnNamedLikeQualified.valid, false);
+
+    const exactMatch = validateGeminiStatelessToolHistory(
+      [
+        { type: 'tool_search_call', id: 's4', signature: 'sig_call_4' },
+        {
+          type: 'tool_search_result',
+          call_id: 's4',
+          signature: 'sig_res_4',
+          result: [{ type: 'mcp_server_tool', server_name: 'travel', name: 'lookup' }]
+        },
+        { type: 'mcp_server_tool_call', server_name: 'travel', name: 'lookup' }
+      ],
+      { deferredMcpServerNames: ['travel'] }
+    );
+    assert.equal(exactMatch.valid, true);
+  });
+
+  test('P1-3 & P1-4: quoted empty CSV records kept and numeric columns preserve literal NA', async () => {
+    await withTempDir((dir) => {
+      fs.writeFileSync(path.join(dir, 'quoted_empty.csv'), 'x\r\n""\r\nNA\r\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'num_na.csv'), 'region\n1\nNA\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'quoted_eof.csv'), 'x\r\n""', 'utf8');
+      fs.writeFileSync(path.join(dir, 'blank_line.csv'), 'x\r\n\r\nNA\r\n', 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+
+      const quotedEmpty = schema.files.find((f) => f.relPath === 'quoted_empty.csv');
+      assert.equal(quotedEmpty.rowCount, 2);
+      assert.equal(quotedEmpty.columns[0].nullable, true);
+      assert.equal(quotedEmpty.columns[0].hasLiteralNaString, true);
+
+      const quotedEof = schema.files.find((f) => f.relPath === 'quoted_eof.csv');
+      assert.equal(quotedEof.rowCount, 1);
+      assert.equal(quotedEof.columns[0].nullable, true);
+
+      const blankLine = schema.files.find((f) => f.relPath === 'blank_line.csv');
+      assert.equal(blankLine.rowCount, 1);
+
+      const numNa = schema.files.find((f) => f.relPath === 'num_na.csv');
+      const col = numNa.columns[0];
+      assert.equal(col.inferredType, 'string');
+      assert.equal(col.nullable, false);
+      assert.equal(col.hasLiteralNaString, true);
+      assert.ok(col.sampleValues.includes('1'));
+      assert.ok(col.sampleValues.includes('NA'));
+    });
+  });
+
+  test('P1-5: hazard detection scans beyond presentation caps (CSV col 31, JSON 501, JSONL 201, JSON obj key 31)', async () => {
+    await withTempDir((dir) => {
+      // 31-column CSV with NA exclusively in col 31
+      const headers = Array.from({ length: 31 }, (_, i) => `c${i + 1}`).join(',');
+      const row = Array.from({ length: 31 }, (_, i) => (i === 30 ? 'NA' : '1')).join(',');
+      fs.writeFileSync(path.join(dir, 'wide.csv'), `${headers}\n${row}\n`, 'utf8');
+
+      // 501-record JSON array with null and [] exclusively in record 501
+      const arr = Array.from({ length: 500 }, (_, i) => ({ id: i, tag: 'ok' }));
+      arr.push({ id: 500, tag: null, filters: [] });
+      fs.writeFileSync(path.join(dir, 'many.json'), JSON.stringify(arr), 'utf8');
+
+      // 201-line JSONL with null and [] exclusively in line 201
+      const lines = Array.from({ length: 200 }, (_, i) => JSON.stringify({ id: i, note: 'ok' }));
+      lines.push(JSON.stringify({ id: 200, note: null, scopes: [] }));
+      fs.writeFileSync(path.join(dir, 'many.jsonl'), lines.join('\n') + '\n', 'utf8');
+
+      // 32-key JSON object with null and [] beyond key 30
+      const obj = {};
+      for (let i = 1; i <= 30; i += 1) obj[`k${i}`] = i;
+      obj.late_null = null;
+      obj.late_empty = [];
+      fs.writeFileSync(path.join(dir, 'wide_obj.json'), JSON.stringify(obj), 'utf8');
+
+      const schema = introspectWorkspaceSchemas(dir);
+
+      const wideCsv = schema.files.find((f) => f.relPath === 'wide.csv');
+      assert.equal(wideCsv.columns.length, 30);
+      assert.equal(wideCsv.hasLiteralNaHazard, true);
+      assert.deepEqual(wideCsv.naHazardColumns, ['c31']);
+      assert.equal(wideCsv.hazardScanIncomplete, false);
+
+      const manyJson = schema.files.find((f) => f.relPath === 'many.json');
+      assert.ok(manyJson.nullFields.includes('tag'));
+      assert.ok(manyJson.emptyArrayFields.includes('filters'));
+      assert.equal(manyJson.hazardScanIncomplete, false);
+
+      const manyJsonl = schema.files.find((f) => f.relPath === 'many.jsonl');
+      assert.ok(manyJsonl.nullFields.includes('note'));
+      assert.ok(manyJsonl.emptyArrayFields.includes('scopes'));
+      assert.equal(manyJsonl.hazardScanIncomplete, false);
+
+      const wideObj = schema.files.find((f) => f.relPath === 'wide_obj.json');
+      assert.equal(wideObj.topLevelKeys.length, 30);
+      assert.ok(wideObj.nullFields.includes('late_null'));
+      assert.ok(wideObj.emptyArrayFields.includes('late_empty'));
+      assert.equal(wideObj.hazardScanIncomplete, false);
+    });
+  });
+
+  test('P1-6 & P1-7: SQLite keeps user table sqliteData and renders failed COUNT(*) as null / unknown rows', async () => {
+    await withTempDir((dir) => {
+      const dbPath = path.join(dir, 'test.sqlite');
+      const sq = openSqliteDb(dbPath);
+      sq.exec(`
+        CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+        INSERT INTO sqliteData (id, label) VALUES (1, 'alpha'), (2, 'beta');
+        CREATE VIEW broken_view AS SELECT nonexistent_custom_fn(id) AS v FROM sqliteData;
+      `);
+      sq.close();
+
+      const schema = introspectWorkspaceSchemas(dir);
+      const sqliteFile = schema.files.find((f) => f.relPath === 'test.sqlite');
+      assert.equal(sqliteFile.validSqlite, true);
+
+      const userTbl = sqliteFile.tables.find((t) => t.name === 'sqliteData');
+      assert.ok(userTbl, 'sqliteData must not be filtered out by LIKE wildcard');
+      assert.equal(userTbl.rowCount, 2);
+
+      const brokenView = sqliteFile.tables.find((t) => t.name === 'broken_view');
+      assert.ok(brokenView);
+      assert.equal(brokenView.rowCount, null);
+      assert.ok(brokenView.rowCountError);
+
+      assert.match(schema.schemaSummaryText, /sqliteData \(table, 2 rows:/);
+      assert.match(schema.schemaSummaryText, /broken_view \(view, unknown rows:/);
+    });
+  });
+
+  test('P1-8 (CB-09): large-file (>64 MiB) prefix SHA-256 is invariant to options.maxDocBytes', async () => {
+    await withTempDir((dir) => {
+      const bigPath = path.join(dir, 'big.bin');
+      const fd = fs.openSync(bigPath, 'w');
+      fs.writeSync(fd, Buffer.alloc(140000, 0x41));
+      fs.ftruncateSync(fd, 65 * 1024 * 1024);
+      fs.closeSync(fd);
+
+      const s64 = introspectWorkspaceSchemas(dir, { maxDocBytes: 65536 });
+      const s128 = introspectWorkspaceSchemas(dir, { maxDocBytes: 131072 });
+      const s256 = introspectWorkspaceSchemas(dir, { maxDocBytes: 262144 });
+
+      assert.equal(s64.fileDigests['big.bin'], s128.fileDigests['big.bin']);
+      assert.equal(s256.fileDigests['big.bin'], s128.fileDigests['big.bin']);
+
+      const noDrift = evaluateSourceFingerprintDrift({
+        baselineDigests: { 'big.bin': s64.fileDigests['big.bin'] },
+        workspaceDir: dir
+      });
+      assert.equal(noDrift.drifted, false);
+    });
+  });
+
+  test('P1-9: oversized single-line task goal is truncated independently and flagged', async () => {
+    const giantGoal = `Compute settlement adjustment ${Array.from({ length: 200 }, (_, i) => `item${i}`).join(' ')}`;
+    const res = await compileTurnZeroGrounding({
+      goal: giantGoal,
+      maxGroundingTokens: 120
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.data.goalTruncated, true);
+    assert.ok(res.data.compiledContextBlock.includes('Compute settlement adjustment'));
+    assert.match(res.summary, /goal truncated/);
+    assert.ok(res.data.tokenStats.totalGroundingTokens <= 120);
+  });
+
+  test('P1-10: retrievedChunks and seenChunkIds strictly match chunks rendered in compiledContextBlock', async () => {
+    const extraDocs = Array.from({ length: 12 }, (_, i) => ({
+      id: `doc_${i}`,
+      text: `Rule ${i}: settlement discount policy applies tier coefficient ${i}.`
+    }));
+    const res = await compileTurnZeroGrounding({
+      goal: 'settlement discount policy tier',
+      extraDocs,
+      maxGroundingTokens: 703,
+      maxDocEvidenceTokens: 703,
+      topKChunks: 6
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      res.data.seenChunkIds,
+      res.data.retrievedChunks.map((c) => c.chunkId)
+    );
+    for (const chunkId of res.data.seenChunkIds) {
+      assert.ok(
+        res.data.compiledContextBlock.includes(`[${chunkId}]`),
+        `Chunk ${chunkId} must appear in compiledContextBlock`
+      );
+    }
+    assert.ok(res.data.tokenStats.totalGroundingTokens <= 703);
+  });
+
+  test('P1-11: dynamic extraDocs do not alter static prefix allocation or prefixHash', async () => {
+    const standingInvariants = Array.from(
+      { length: 20 },
+      (_, i) => `Invariant ${i}: always validate ledger balance equations and preserve literal strings before output.`
+    );
+    const rWithout = await compileTurnZeroGrounding({
+      goal: 'Summarize status',
+      standingInvariants,
+      extraDocs: [],
+      maxGroundingTokens: 300,
+      maxDocEvidenceTokens: 0
+    });
+    const rWith = await compileTurnZeroGrounding({
+      goal: 'Summarize status',
+      standingInvariants,
+      extraDocs: ['a'],
+      maxGroundingTokens: 300,
+      maxDocEvidenceTokens: 0
+    });
+    assert.equal(rWithout.ok, true);
+    assert.equal(rWith.ok, true);
+    assert.equal(rWithout.data.prefixHash, rWith.data.prefixHash);
+    assert.equal(rWithout.data.compiledSystemPrompt, rWith.data.compiledSystemPrompt);
+  });
+
+  test('P1-12: explicit maxGroundingTokens ceilings are honored and invalid values fail validation', async () => {
+    const smallBudget = await compileTurnZeroGrounding({
+      goal: 'hi',
+      maxGroundingTokens: 10
+    });
+    assert.equal(smallBudget.ok, true);
+    assert.equal(smallBudget.data.tokenStats.maxGroundingTokens, 10);
+    assert.ok(smallBudget.data.tokenStats.totalGroundingTokens <= 10);
+    assert.ok(estimateTokenCount(smallBudget.data.compiledSystemPrompt) <= 10);
+
+    for (const bad of [0, -5, 12.5, 'abc', '', false, {}]) {
+      const errRes = await compileTurnZeroGrounding({
+        goal: 'hi',
+        maxGroundingTokens: bad
+      });
+      assert.equal(errRes.ok, false, `Expected validation failure for ${JSON.stringify(bad)}`);
+      assert.equal(errRes.error.code, 'VALIDATION_ERROR');
+    }
+
+    const harness = createGroundedHarness({ dbPath: ':memory:' });
+    try {
+      const gsErr = await harness.groundAndStartSession({
+        goal: 'hi',
+        maxGroundingTokens: 0
+      });
+      assert.equal(gsErr.ok, false);
+      assert.equal(gsErr.error.code, 'VALIDATION_ERROR');
+    } finally {
+      harness.close();
+    }
+
+    const stdoutLines = [];
+    const stderrLines = [];
+    const cliErr = await cli.run(['ground', '--json', '--max-tokens', '0'], {
+      stdout: (l) => stdoutLines.push(l),
+      stderr: (l) => stderrLines.push(l)
+    });
+    assert.notEqual(cliErr.exitCode, 0);
+    assert.equal(cliErr.result?.ok, false);
+    assert.equal(cliErr.result?.error?.code, 'VALIDATION_ERROR');
+  });
+
+  test('P1-13, P1-14, P1-15 & P1-16: scale-policy canonical reuse, spec guard, >64 dep tier check, preset preference', () => {
+    const db = openSqliteDb(':memory:');
+    try {
+      const reg = createComponentEcosystemRegistry({ db });
+
+      // P1-13: key-order-insensitive verified reuse
+      const composed = reg.composeConfig({
+        model: 'gemini-4-argon',
+        taskTrait: 'coding_default',
+        reuseVerified: false
+      });
+      const reversedSpec = {};
+      for (const k of Object.keys(composed.mergedSpec).reverse()) {
+        reversedSpec[k] = composed.mergedSpec[k];
+      }
+      const verified = reg.recordTrialEvaluation({
+        configId: composed.configId,
+        scaleTier: composed.scaleTier,
+        taskTrait: 'coding_default',
+        selectedComponents: composed.selectedComponents,
+        mergedSpec: reversedSpec,
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(verified.verified, true);
+
+      const reused = reg.composeConfig({
+        model: 'gemini-4-argon',
+        taskTrait: 'coding_default',
+        reuseVerified: true
+      });
+      assert.equal(reused.reusedVerifiedConfig, true);
+      assert.equal(reused.verified, true);
+
+      // P1-16: explicit preferFreehandOnFrontier: false does not reuse verified Freehand config
+      const scaffoldedForced = reg.composeConfig({
+        model: 'gemini-4-argon',
+        taskTrait: 'coding_default',
+        preferFreehandOnFrontier: false,
+        reuseVerified: true
+      });
+      assert.equal(scaffoldedForced.reusedVerifiedConfig, false);
+      assert.ok(scaffoldedForced.selectedComponents.includes('preset:scaffolded_2pc'));
+      assert.ok(!scaffoldedForced.selectedComponents.includes('preset:freehand_minimal'));
+
+      // P1-14: incompatible trial mergedSpec cannot promote or displace valid verified config
+      const bogusTrial = reg.recordTrialEvaluation({
+        configId: 'bogus_incompatible_spec',
+        scaleTier: composed.scaleTier,
+        taskTrait: 'coding_default',
+        selectedComponents: composed.selectedComponents,
+        mergedSpec: { contextMode: 'test' },
+        passedVerifyStop: true,
+        minTrialsToVerify: 1
+      });
+      assert.equal(bogusTrial.trialPassed, false);
+      assert.equal(bogusTrial.verified, false);
+      const stillVerified = reg.getVerifiedConfig({
+        scaleTier: composed.scaleTier,
+        taskTrait: 'coding_default'
+      });
+      assert.equal(stillVerified.configId, composed.configId);
+
+      // P1-15: dependency expansion beyond 64 entries still enforces tier requirements
+      const manyIds = [];
+      for (let i = 0; i < 64; i += 1) {
+        const id = `bulk:c${String(i).padStart(2, '0')}`;
+        reg.registerComponent({ componentId: id, slot: `slot_${i}`, label: id, config: {} });
+        manyIds.push(id);
+      }
+      reg.registerComponent({
+        componentId: 'dep:small_only',
+        slot: 'slot_dep',
+        label: 'Small Only Dep',
+        config: {}
+      });
+      reg.addRelationEdge({
+        fromId: manyIds[63],
+        toId: 'dep:small_only',
+        relation: 'REQUIRES',
+        rationale: 'last component needs small_only'
+      });
+      reg.addRelationEdge({
+        fromId: 'dep:small_only',
+        toId: `tier:${SCALE_TIERS.SMALL_MODEL}`,
+        relation: 'REQUIRES',
+        rationale: 'only allowed on SMALL_MODEL'
+      });
+
+      const expandedMid = reg.composeConfig({
+        scaleTier: SCALE_TIERS.MID_MODEL,
+        requestedComponents: manyIds,
+        reuseVerified: false
+      });
+      assert.ok(!expandedMid.selectedComponents.includes('dep:small_only'));
+      assert.ok(!expandedMid.selectedComponents.includes(manyIds[63]));
+      assert.ok(
+        expandedMid.rejectedComponents.some(
+          (r) => r.componentId === 'dep:small_only' && r.reason === 'REQUIRED_TIER_MISMATCH'
+        )
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  test('P1-17 & P1-18: client search default name validates replay and pinned tools do not crowd out deferred hits', () => {
+    const tools = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        name: `pinned_billing_${i}`,
+        description: `Billing invoice helper number ${i}.`,
+        inputSchema: { type: 'object', properties: {} }
+      })),
+      {
+        name: 'deferred_archive_helper',
+        description: 'Archive billing invoice statements for compliance.',
+        inputSchema: { type: 'object', properties: {} }
+      }
+    ];
+    const pinnedNames = tools.slice(0, 12).map((t) => t.name);
+
+    const built = buildGeminiInteractionsTools(tools, {
+      mode: 'client',
+      model: 'gemini-4-argon',
+      pinnedToolNames: pinnedNames,
+      deferThreshold: 5
+    });
+
+    const hit = built.resolveClientSearchResult({
+      id: 'fc_search_1',
+      arguments: { query: 'billing invoice', limit: 5 }
+    });
+    assert.equal(hit.name, 'search_tool_registry');
+    assert.ok(hit.result.some((r) => r.name === 'deferred_archive_helper'));
+
+    const replay = validateGeminiStatelessToolHistory(
+      [
+        { type: 'function_call', name: 'search_tool_registry', id: 'fc_search_1' },
+        hit,
+        { type: 'function_call', name: 'deferred_archive_helper', id: 'fc_def_1' }
+      ],
+      { deferredToolNames: built.deferredToolNames }
+    );
+    assert.equal(replay.valid, true);
+
+    const customBuilt = buildGeminiInteractionsTools(tools, {
+      mode: 'client',
+      model: 'gemini-4-argon',
+      pinnedToolNames: pinnedNames,
+      deferThreshold: 5,
+      clientSearchName: 'lookup_custom_tools'
+    });
+    const customHit = customBuilt.resolveClientSearchResult({
+      id: 'fc_search_2',
+      arguments: { query: 'billing invoice', limit: 5 }
+    });
+    const customReplay = validateGeminiStatelessToolHistory(
+      [
+        { type: 'function_call', name: 'lookup_custom_tools', id: 'fc_search_2' },
+        customHit,
+        { type: 'function_call', name: 'deferred_archive_helper', id: 'fc_def_2' }
+      ],
+      {
+        deferredToolNames: customBuilt.deferredToolNames,
+        clientSearchName: 'lookup_custom_tools'
+      }
+    );
+    assert.equal(customReplay.valid, true);
+  });
+
+  test('P1-19: snake_case workspace_dir works on /api/ground, /api/ground-and-start, and direct compileTurnZeroGrounding', async () => {
+    await withTempDir(async (rootDir) => {
+      const subDir = path.join(rootDir, 'sub');
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.writeFileSync(path.join(subDir, 'items.csv'), 'id,name\n1,widget\n', 'utf8');
+
+      const direct = await compileTurnZeroGrounding({
+        goal: 'inspect items',
+        workspace_dir: subDir
+      });
+      assert.equal(direct.ok, true);
+      assert.equal(direct.data.workspace.fileCount, 1);
+
+      const { server, close } = buildServer({ dbPath: ':memory:', workspaceRoot: rootDir });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const { port } = server.address();
+        const base = `http://127.0.0.1:${port}`;
+
+        const gResp = await fetch(`${base}/api/ground`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'inspect items', workspace_dir: 'sub' })
+        });
+        assert.equal(gResp.status, 200);
+        const gJson = await gResp.json();
+        assert.equal(gJson.data.workspace.fileCount, 1);
+
+        const gsResp = await fetch(`${base}/api/ground-and-start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal: 'inspect items', workspace_dir: 'sub' })
+        });
+        assert.equal(gsResp.status, 201);
+        const gsJson = await gsResp.json();
+        assert.equal(gsJson.data.grounding.workspace.fileCount, 1);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+        close();
+      }
+    });
+  });
+
+  test('P1-20: serve --json emits pure JSON stdout without plain-text listening banner', () => {
+    const script = `
+      import { cli } from ${JSON.stringify(BIN_PATH)};
+      const lines = [];
+      const res = await cli.run(['serve', '--json', '--port', '0', '--db-path', ':memory:'], {
+        stdout: (line) => lines.push(line),
+        stderr: () => {}
+      });
+      process.stdout.write(JSON.stringify({ exitCode: res.exitCode, lines }));
+      process.exit(0);
+    `;
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 10000
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+    const payload = JSON.parse(proc.stdout.trim());
+    assert.equal(payload.exitCode, 0);
+    assert.equal(payload.lines.length, 1);
+    const envelope = JSON.parse(payload.lines[0]);
+    assert.equal(envelope.ok, true);
+    assert.equal(envelope.tool, 'krusch_grounded_serve');
+  });
+});
