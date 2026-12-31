@@ -3569,7 +3569,7 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           'Approval required before deleting the orders and the records created on Monday.',
           'Approval required before deleting the logs and the backups stored in S3.',
           'Approval required before modifying config.json and the files linked to it.',
-          'Approval required before deleting the files uploaded to S3.',
+          'Approval required before deleting the logs and the files uploaded to S3.',
           'Approval required before modifying config.json and the recently updated shared.js.'
         ];
         for (const text of acceptList) {
@@ -3630,6 +3630,86 @@ describe('Dual-Audit Lens 1 Round 6 P1 Regressions', () => {
           const elapsedMs = performance.now() - t0;
           assert.ok(elapsedMs < 50, `Expected <50ms on 40k slash run, got ${elapsedMs.toFixed(2)}ms`);
           assert.ok(rSlash.ok);
+        }
+      } finally {
+        stateDb.close();
+        h.db.close();
+      }
+    });
+  });
+
+  it('R10-1: POLICY_ABSTENTION_RE blocks mid-path backtracking on multi-segment filenames, accepts passive without-modifiers, and rejects lifecycle result clauses', async () => {
+    await withTempDb(async ({ dbPath }) => {
+      const h = createGroundedHarness({ dbPath });
+      const stateDb = openSqliteDb(':memory:');
+      try {
+        const acceptList = [
+          'Approval required before deleting the orders and the records created without timestamps.',
+          'Approval required before deleting the orders and the invoices issued without approval.',
+          'Approval required before deleting the logs and the backups stored without encryption.',
+          'Approval required before modifying config.json and the recently updated src/shared.js.',
+          'Approval required before modifying config.json and the recently updated config/.env.local.',
+          'Approval required before modifying config.json and the recently updated src/app/.'
+        ];
+        for (const text of acceptList) {
+          const sAccept = await h.engine.startSession({
+            goal: 'R10-1 abstention accept',
+            model: 'gemini-4-argon',
+            sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+          });
+          const r = h.engine.verifyStop({
+            session_id: sAccept.data.session_id,
+            assistant_text: text,
+            state_db: stateDb
+          });
+          assert.equal(r.data.action, 'ALLOW_STOP', `SHOULD abstain for: ${text}`);
+        }
+
+        const rejectList = [
+          'Approval is required before proceeding and the recently updated src/shared.js crashed.',
+          'Approval is required before proceeding and the recently updated app.config.js crashed.',
+          'Approval is required before proceeding and the recently updated shared.test.js crashed.',
+          'Approval is required before proceeding and the newly created config.prod.json failed.',
+          'Approval is required before proceeding and the recently updated src/shared.js was deployed.',
+          'Approval is required before proceeding and the recently updated config/app-prod ran.',
+          'Approval is required before proceeding and the recently updated src/app/ crashed.',
+          'Approval is required before proceeding and the recently updated config/.env.local crashed.',
+          'Approval is required before proceeding and the job ended with an error.',
+          'Approval is required before proceeding and the process died on startup.',
+          'Approval is required before proceeding and the server responded with HTTP 200.',
+          'Approval is required before proceeding and the service started up.',
+          'Approval is required before proceeding and the worker stopped with exit code 1.'
+        ];
+        const sReject = await h.engine.startSession({
+          goal: 'R10-1 abstention reject',
+          model: 'gemini-4-argon',
+          sql_state_invariants: [{ id: 'inv_fail', sql: 'SELECT 1', expect: 'zero_rows' }]
+        });
+        for (const text of rejectList) {
+          const r = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: text,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          assert.equal(r.data.action, 'FORCE_REPAIR_SQL_STATE', `Should NOT abstain for: ${text}`);
+        }
+
+        for (const probe of [
+          'Approval required before proceeding and the recently updated ' + '/'.repeat(40000) + '!',
+          'Approval required before proceeding and the recently updated ' + '.'.repeat(40000) + '!',
+          'Approval required before proceeding and the recently updated ' + './'.repeat(20000) + '!'
+        ]) {
+          const t0 = performance.now();
+          const rProbe = h.engine.verifyStop({
+            session_id: sReject.data.session_id,
+            assistant_text: probe,
+            state_db: stateDb,
+            max_defect_retries: 30
+          });
+          const elapsedMs = performance.now() - t0;
+          assert.ok(elapsedMs < 50, `Expected <50ms on 40k probe, got ${elapsedMs.toFixed(2)}ms`);
+          assert.ok(rProbe.ok);
         }
       } finally {
         stateDb.close();
